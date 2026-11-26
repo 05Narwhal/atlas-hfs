@@ -10,7 +10,9 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-atlas-hfs = { path = ".." }
+# The test volume builder and the in-memory volume the write target uses.
+atlas-hfs = { path = "..", features = ["test-util"] }
+atlas-hfsplus = { path = "../../atlas-hfsplus", features = ["test-util"] }
 atlas-fs-core = { version = "26.0.2-a", path = "../../atlas-fs-core" }
 
 # Keeps the fuzz crate out of the library's own build.
@@ -23,6 +25,13 @@ debug = 1
 [[bin]]
 name = "hfs_records"
 path = "fuzz_targets/hfs_records.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hfs_write"
+path = "fuzz_targets/hfs_write.rs"
 test = false
 doc = false
 bench = false

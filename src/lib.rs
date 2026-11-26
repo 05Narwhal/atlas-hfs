@@ -95,6 +95,7 @@ use mdb::{Mdb, block_area, read_mdb};
 pub mod catalog;
 pub mod encoding;
 pub mod extents;
+pub mod fork_write;
 #[cfg(test)]
 mod fuzz_seeds;
 pub mod mdb;
