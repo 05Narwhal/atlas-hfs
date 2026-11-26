@@ -308,18 +308,45 @@ fn names_follow_the_classic_rules() {
 #[test]
 fn write_support_says_what_is_allowed() {
     let (_, fs) = mount(base(512, 200, 4096));
+    // The root can have items made in it and nothing else.
     let w = fs.write_support(ROOT);
     assert!(w.create.is_yes());
     assert!(!w.rename.is_yes() && !w.remove.is_yes() && !w.overwrite.is_yes());
+    // A folder: create, rename and remove; no data to overwrite.
+    let w = fs.write_support(NodeId(16));
+    assert!(w.create.is_yes() && w.rename.is_yes() && w.remove.is_yes());
+    assert!(!w.overwrite.is_yes());
+    // A file: everything but create.
     let readme = fs.lookup(NodeId(16), "ReadMe").unwrap().unwrap();
     let w = fs.write_support(readme);
     assert!(!w.create.is_yes());
-    assert!(matches!(
-        fs.rename(readme, ROOT, "x"),
-        Err(Error::Unsupported(_))
-    ));
-    assert!(matches!(fs.remove(readme), Err(Error::Unsupported(_))));
+    assert!(w.rename.is_yes() && w.remove.is_yes() && w.overwrite.is_yes());
     assert!(!fs.write_support(NodeId(12345)).create.is_yes());
+    // A locked file says why.
+    let mut b = VolumeBuilder::new("Atlas");
+    b.block_size(512).spare_blocks(50);
+    b.file(
+        2,
+        "Locked",
+        20,
+        crate::test_volume::FileSpec::new(10).locked(),
+    );
+    let (_, locked_fs) = mount(b.build());
+    let locked = locked_fs.lookup(ROOT, "Locked").unwrap().unwrap();
+    let w = locked_fs.write_support(locked);
+    for allowed in [&w.rename, &w.remove, &w.overwrite] {
+        match allowed {
+            atlas_fs_core::fs::Allowed::No(reason) => {
+                assert_eq!(reason.as_ref(), "the file is locked");
+            }
+            atlas_fs_core::fs::Allowed::Yes => panic!("a locked file allows a change"),
+        }
+    }
+    // The root's reason is given, too.
+    assert!(matches!(
+        fs.write_support(ROOT).rename,
+        atlas_fs_core::fs::Allowed::No(ref r) if r.contains("root")
+    ));
 }
 
 // ---------------------------------------------------------------------
@@ -707,6 +734,653 @@ fn reads_during_and_after_writes_agree() {
 }
 
 // ---------------------------------------------------------------------
+// Rename, move, remove, overwrite.
+// ---------------------------------------------------------------------
+
+use crate::test_volume::FileSpec;
+
+/// `b`'s image with the clump sizes of both trees set (both MDB copies).
+fn clumped(b: &VolumeBuilder, clump: u32) -> Vec<u8> {
+    let mut image = b.build();
+    let end = image.len();
+    for at in [1024, end - 1024] {
+        image[at + 74..at + 78].copy_from_slice(&clump.to_be_bytes());
+        image[at + 78..at + 82].copy_from_slice(&clump.to_be_bytes());
+    }
+    image
+}
+
+/// `drNmFls`, `drNmRtDirs`, `drFilCnt`, `drDirCnt`.
+fn counts(image: &[u8]) -> (u16, u16, u32, u32) {
+    let m = mdb_of(image);
+    (
+        m.root_file_count,
+        m.root_dir_count,
+        m.file_count,
+        m.dir_count,
+    )
+}
+
+/// The free block count the last commit wrote.
+fn free_of(target: &MemTarget) -> u16 {
+    mdb_of(&target.snapshot()).free_blocks
+}
+
+fn read_stream(fs: &dyn FileSystem, node: NodeId, stream: Stream) -> Vec<u8> {
+    let src = fs.open(node, stream).expect("open");
+    let mut out = vec![0u8; src.len() as usize];
+    src.read_at(0, &mut out).expect("read");
+    out
+}
+
+fn proceed() -> impl FnMut(u64) -> ControlFlow<()> {
+    |_| ControlFlow::Continue(())
+}
+
+fn overwrite(fs: &HfsWrite, node: NodeId, data: &[u8]) -> atlas_fs_core::error::Result<()> {
+    fs.overwrite(
+        node,
+        &mut &data[..],
+        data.len() as u64,
+        &NewTimes::default(),
+        &mut proceed(),
+    )
+}
+
+/// Leaves the free space as 30 one-block holes and (about) `tail` blocks in
+/// one piece, so a file of more blocks than the tail has several extents.
+fn fragment_free_space(fs: &HfsWrite, target: &MemTarget, tail: u32) {
+    let pad = dir(fs, ROOT, "Pad");
+    let ids: Vec<NodeId> = (0..60u8)
+        .map(|i| file(fs, pad, &format!("pad {i:02}"), &[i; 512]))
+        .collect();
+    for id in ids.iter().skip(1).step_by(2) {
+        fs.remove(*id).unwrap();
+    }
+    let free = u32::from(free_of(target));
+    let filler = (free - 30 - tail) as usize * 512;
+    file(fs, ROOT, "filler", &vec![5u8; filler]);
+}
+
+#[test]
+fn rename_in_place_covers_case_only_and_duplicates() {
+    let (target, fs) = mount(base(512, 200, 4096));
+    let docs = NodeId(16);
+    let readme = NodeId(17);
+
+    // The same folder and the same name: nothing is written, not even a bit.
+    let before = target.snapshot();
+    fs.rename(readme, docs, "ReadMe").unwrap();
+    assert_eq!(target.snapshot(), before);
+    assert!(!fs.is_dirty());
+
+    // Case only, on a file with no thread (Mac OS wrote many like it).
+    fs.rename(readme, docs, "README").unwrap();
+    let names: Vec<_> = list(&fs, docs).into_keys().collect();
+    assert_eq!(names, ["README"]);
+    assert_eq!(fs.lookup(docs, "readme").unwrap(), Some(readme));
+    assert_eq!(
+        fs.metadata(docs).unwrap().modified.unwrap().unix_seconds(),
+        NOW_UNIX + i64::from(OFFSET)
+    );
+    // Case only on a file and a folder that have threads, then a new name.
+    let a = file(&fs, docs, "a", b"x");
+    fs.rename(a, docs, "A").unwrap();
+    let sub = dir(&fs, docs, "sub");
+    fs.rename(sub, docs, "SUB").unwrap();
+    assert!(list(&fs, docs).contains_key("A") && list(&fs, docs).contains_key("SUB"));
+    fs.rename(a, docs, "b").unwrap();
+    assert_eq!(fs.lookup(docs, "B").unwrap(), Some(a));
+    assert_eq!(read_all(&fs, a), b"x");
+
+    // A name in use, under another spelling: refused with the name shown,
+    // and the image stays as it was.
+    let c = file(&fs, docs, "c", b"yy");
+    let before = target.snapshot();
+    match fs.rename(c, docs, "B") {
+        Err(Error::AlreadyExists { name }) => assert_eq!(name, "B"),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        fs.rename(c, docs, "a:b"),
+        Err(Error::InvalidName { .. })
+    ));
+    assert!(matches!(
+        fs.rename(c, docs, &"n".repeat(32)),
+        Err(Error::InvalidName { .. })
+    ));
+    assert_eq!(target.snapshot(), before);
+
+    fs.close().unwrap();
+    assert_clean(&target.snapshot());
+}
+
+#[test]
+fn moves_keep_the_counters_and_refuse_loops() {
+    let mut b = VolumeBuilder::new("Atlas");
+    b.block_size(512).spare_blocks(200);
+    b.folder(2, "Docs", 16);
+    b.file(16, "ReadMe", 17, FileSpec::new(1000));
+    b.file(2, "Locked", 18, FileSpec::new(10).locked());
+    let image = clumped(&b, 4096);
+    assert_clean(&image);
+    let (target, fs) = mount(image);
+    let docs = NodeId(16);
+    let readme = NodeId(17);
+    let locked = NodeId(18);
+    let inner = dir(&fs, docs, "Inner");
+    let deeper = dir(&fs, inner, "Deeper");
+    let made = file(&fs, docs, "made", b"hello");
+    fs.close().unwrap();
+    let image = target.snapshot();
+    assert_clean(&image);
+    // (root files, root folders, files, folders)
+    assert_eq!(counts(&image), (1, 1, 3, 3));
+
+    // A threadless and a threaded file out of Docs and into the root.
+    fs.rename(readme, ROOT, "ReadMe").unwrap();
+    fs.rename(made, ROOT, "made").unwrap();
+    // A folder with children, into the root and then into a sibling.
+    fs.rename(inner, ROOT, "Inner").unwrap();
+    fs.close().unwrap();
+    let image = target.snapshot();
+    assert_clean(&image);
+    assert_eq!(counts(&image), (3, 2, 3, 3));
+    assert_eq!(fs.lookup(ROOT, "ReadMe").unwrap(), Some(readme));
+    assert_eq!(read_all(&fs, made), b"hello");
+    assert!(fs.lookup(inner, "Deeper").unwrap().is_some());
+    fs.rename(inner, docs, "Inner2").unwrap();
+    fs.rename(readme, deeper, "ReadMe back").unwrap();
+    fs.rename(made, inner, "made").unwrap();
+    fs.close().unwrap();
+    let image = target.snapshot();
+    assert_clean(&image);
+    assert_eq!(counts(&image), (1, 1, 3, 3));
+    assert_eq!(fs.lookup(deeper, "ReadMe back").unwrap(), Some(readme));
+    assert_eq!(fs.lookup(inner, "made").unwrap(), Some(made));
+
+    // A folder into itself, into a child, into a grandchild: refused, and the
+    // image is byte-equal. (`inner` is now in Docs, `deeper` in `inner`.)
+    let before = target.snapshot();
+    for (node, into) in [(docs, docs), (docs, inner), (docs, deeper), (inner, deeper)] {
+        let result = fs.rename(node, into, "loop");
+        assert!(
+            matches!(result, Err(Error::ReadOnly { .. })),
+            "{node:?} into {into:?}: {result:?}"
+        );
+    }
+    // A file is not a folder; the root cannot move; a locked file cannot.
+    assert!(matches!(
+        fs.rename(inner, readme, "x"),
+        Err(Error::NotADirectory { .. })
+    ));
+    assert!(matches!(
+        fs.rename(ROOT, docs, "x"),
+        Err(Error::ReadOnly { .. })
+    ));
+    match fs.rename(locked, docs, "x") {
+        Err(Error::ReadOnly { reason }) => assert!(reason.contains("locked")),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        fs.rename(NodeId(999), docs, "x"),
+        Err(Error::NotFound { .. })
+    ));
+    assert_eq!(target.snapshot(), before);
+    assert_eq!(fs.lookup(ROOT, "Docs").unwrap(), Some(docs));
+}
+
+#[test]
+fn remove_refuses_what_it_must_and_writes_nothing() {
+    let mut b = VolumeBuilder::new("Atlas");
+    b.block_size(512).spare_blocks(200);
+    b.folder(2, "Docs", 16);
+    b.file(16, "ReadMe", 17, FileSpec::new(1000));
+    b.file(2, "Locked", 18, FileSpec::new(10).locked());
+    b.folder(2, "Empty", 19);
+    let (target, fs) = mount(clumped(&b, 4096));
+    let before = target.snapshot();
+    assert!(matches!(fs.remove(NodeId(16)), Err(Error::NotEmpty)));
+    match fs.remove(ROOT) {
+        Err(Error::ReadOnly { reason }) => assert!(reason.contains("root")),
+        other => panic!("{other:?}"),
+    }
+    match fs.remove(NodeId(18)) {
+        Err(Error::ReadOnly { reason }) => assert!(reason.contains("locked")),
+        other => panic!("{other:?}"),
+    }
+    for id in [9999, 3, 1] {
+        assert!(matches!(fs.remove(NodeId(id)), Err(Error::NotFound { .. })));
+    }
+    assert_eq!(target.snapshot(), before);
+    assert!(!fs.is_dirty());
+
+    // An empty folder goes; so does a file (no thread), then its folder.
+    fs.remove(NodeId(19)).unwrap();
+    assert!(fs.lookup(ROOT, "Empty").unwrap().is_none());
+    assert!(matches!(fs.remove(NodeId(16)), Err(Error::NotEmpty)));
+    fs.remove(NodeId(17)).unwrap();
+    fs.remove(NodeId(16)).unwrap();
+    assert!(matches!(fs.remove(NodeId(16)), Err(Error::NotFound { .. })));
+    fs.close().unwrap();
+    let image = target.snapshot();
+    assert_clean(&image);
+    // Only the locked file is left.
+    assert_eq!(counts(&image), (1, 0, 1, 0));
+    assert_eq!(list(&fs, ROOT).len(), 1);
+}
+
+#[test]
+fn remove_notices_a_folder_with_a_record_its_valence_does_not_count() {
+    // The valence says empty; the catalog has a child.
+    let (target, fs) = mount(base(512, 200, 4096));
+    let folder = dir(&fs, ROOT, "Liar");
+    file(&fs, folder, "child", b"x");
+    fs.close().unwrap();
+    drop(fs);
+    let mut image = target.snapshot();
+    // Find the folder record by its id and zero its valence.
+    let id = folder.0 as u32;
+    let mdb = mdb_of(&image);
+    let start = mdb.alloc_start() as usize;
+    let end = image.len() - 1024;
+    let mut patched = false;
+    for at in start..end - 12 {
+        // cdrDirRec: type 1, reserved 0, flags (2), valence (2), dirID (4).
+        if image[at] == 1
+            && image[at + 1] == 0
+            && image[at + 6..at + 10] == id.to_be_bytes()
+            && image[at + 4..at + 6] == 1u16.to_be_bytes()
+        {
+            image[at + 4..at + 6].copy_from_slice(&0u16.to_be_bytes());
+            patched = true;
+            break;
+        }
+    }
+    assert!(patched, "the folder record was not found");
+    let (target, fs) = mount(image);
+    let before = target.snapshot();
+    assert!(matches!(fs.remove(folder), Err(Error::NotEmpty)));
+    assert!(!fs.is_dirty());
+    assert_eq!(target.snapshot(), before);
+}
+
+#[test]
+fn remove_frees_a_file_built_with_overflow_extents_in_both_forks() {
+    let mut b = VolumeBuilder::new("Atlas");
+    b.block_size(512).spare_blocks(300);
+    b.folder(2, "Docs", 16);
+    b.file(
+        16,
+        "Frag",
+        20,
+        FileSpec::new(20 * 512)
+            .fragments(8)
+            .rsrc(6 * 512)
+            .rsrc_fragments(5),
+    );
+    b.file(16, "Other", 21, FileSpec::new(700));
+    let image = clumped(&b, 4096);
+    assert_clean(&image);
+    let free0 = mdb_of(&image).free_blocks;
+    let (target, fs) = mount(image);
+    let frag = fs.lookup(NodeId(16), "Frag").unwrap().unwrap();
+    assert!(fs.extents(frag, Stream::Data).unwrap().len() > 3);
+    assert!(fs.extents(frag, Stream::Resource).unwrap().len() > 3);
+    fs.remove(frag).unwrap();
+    fs.close().unwrap();
+    let after = target.snapshot();
+    assert_eq!(mdb_of(&after).free_blocks, free0 + 26);
+    assert_clean(&after);
+    assert!(fs.lookup(NodeId(16), "Frag").unwrap().is_none());
+    let other = fs.lookup(NodeId(16), "Other").unwrap().unwrap();
+    assert_eq!(read_all(&fs, other).len(), 700);
+}
+
+#[test]
+fn removing_a_file_the_writer_fragmented_gives_every_block_back() {
+    let (target, fs) = mount(base(512, 200, 4096));
+    fragment_free_space(&fs, &target, 12);
+    fs.close().unwrap();
+    assert_clean(&target.snapshot());
+    let before = free_of(&target);
+    let data = bytes_of(25 * 512 + 100, 4);
+    let id = file(&fs, NodeId(16), "Frag", &data);
+    assert!(
+        fs.extents(id, Stream::Data).unwrap().len() > 3,
+        "the file should have overflow extents"
+    );
+    assert_eq!(read_all(&fs, id), data);
+    fs.close().unwrap();
+    assert_clean(&target.snapshot());
+
+    fs.remove(id).unwrap();
+    fs.close().unwrap();
+    let image = target.snapshot();
+    assert_eq!(mdb_of(&image).free_blocks, before);
+    assert_clean(&image);
+}
+
+#[test]
+fn overwrite_grows_and_shrinks_across_the_extent_boundary() {
+    let (target, fs) = mount(base(512, 200, 4096));
+    fragment_free_space(&fs, &target, 12);
+    let threaded = file(&fs, NodeId(16), "threaded", b"small");
+    for name in ["ReadMe", "threaded"] {
+        for (i, len) in [24 * 512 + 7, 1, 0, 512, 24 * 512, 3]
+            .into_iter()
+            .enumerate()
+        {
+            // A file with no thread is found through a lookup, which the
+            // reader forgets with every commit.
+            let node = fs.lookup(NodeId(16), name).unwrap().unwrap();
+            let data = bytes_of(len, 40 + i as u8);
+            overwrite(&fs, node, &data).unwrap_or_else(|e| panic!("{node:?} to {len}: {e}"));
+            let node = fs.lookup(NodeId(16), name).unwrap().unwrap();
+            assert_eq!(read_all(&fs, node), data, "{node:?} at {len}");
+            assert_eq!(fs.metadata(node).unwrap().size, Some(len as u64));
+            if i == 0 {
+                assert!(
+                    fs.extents(node, Stream::Data).unwrap().len() > 3,
+                    "the grown file should have overflow extents"
+                );
+            }
+            fs.close().unwrap();
+            assert_clean(&target.snapshot());
+        }
+    }
+    // Dates: the modification date follows `times`; the creation date stays.
+    let t = Timestamp::from_unix(1_000_000_000, 0);
+    let created = fs.metadata(threaded).unwrap().created;
+    fs.overwrite(
+        threaded,
+        &mut &b"x"[..],
+        1,
+        &NewTimes {
+            created: Some(Timestamp::from_unix(5, 0)),
+            modified: Some(t),
+        },
+        &mut proceed(),
+    )
+    .unwrap();
+    let meta = fs.metadata(threaded).unwrap();
+    assert_eq!(meta.created, created);
+    assert_eq!(
+        meta.modified.unwrap().unix_seconds(),
+        1_000_000_000 + i64::from(OFFSET)
+    );
+    // A folder, a locked file and a missing node are refused.
+    assert!(matches!(
+        overwrite(&fs, NodeId(16), b"x"),
+        Err(Error::ReadOnly { .. })
+    ));
+    assert!(matches!(
+        overwrite(&fs, NodeId(9999), b"x"),
+        Err(Error::NotFound { .. })
+    ));
+}
+
+#[test]
+fn overwrite_leaves_the_resource_fork_and_refuses_a_locked_file() {
+    let mut b = VolumeBuilder::new("Atlas");
+    b.block_size(512).spare_blocks(200);
+    b.file(
+        2,
+        "Both",
+        20,
+        FileSpec::new(2000)
+            .fragments(2)
+            .rsrc(1500)
+            .rsrc_fragments(2),
+    );
+    b.file(2, "Locked", 21, FileSpec::new(10).locked());
+    let (target, fs) = mount(clumped(&b, 4096));
+    let both = fs.lookup(ROOT, "Both").unwrap().unwrap();
+    let resource = read_stream(&fs, both, Stream::Resource);
+    assert_eq!(resource.len(), 1500);
+    let data = bytes_of(5000, 8);
+    overwrite(&fs, both, &data).unwrap();
+    let both = fs.lookup(ROOT, "Both").unwrap().unwrap();
+    assert_eq!(read_all(&fs, both), data);
+    assert_eq!(read_stream(&fs, both, Stream::Resource), resource);
+    let before = target.snapshot();
+    match overwrite(&fs, NodeId(21), b"x") {
+        Err(Error::ReadOnly { reason }) => assert!(reason.contains("locked")),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(target.snapshot(), before);
+    fs.close().unwrap();
+    assert_clean(&target.snapshot());
+}
+
+#[test]
+fn overwrite_with_too_little_room_writes_nothing() {
+    let (target, fs) = mount(base(512, 100, 4096));
+    let readme = NodeId(17);
+    let big = vec![7u8; 512 * 400];
+    // As the very first operation: not even the dirty bit.
+    let before = target.snapshot();
+    let result = overwrite(&fs, readme, &big);
+    assert!(
+        matches!(
+            result,
+            Err(Error::NoSpace {
+                what: "volume full",
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    assert_eq!(target.snapshot(), before);
+    assert!(!fs.is_dirty());
+    // The old blocks do not count as room: the new file needs as many free
+    // blocks as it has, however big the old one is.
+    let filler = file(&fs, ROOT, "filler", &vec![1u8; 512 * 60]);
+    let free = u32::from(free_of(&target));
+    let before = target.snapshot();
+    let want = vec![2u8; (free as usize + 1) * 512];
+    assert!(matches!(
+        overwrite(&fs, filler, &want),
+        Err(Error::NoSpace { .. })
+    ));
+    assert_eq!(target.snapshot(), before);
+    // Exactly the free blocks fit.
+    let fits = vec![3u8; free as usize * 512];
+    overwrite(&fs, filler, &fits).unwrap();
+    assert_eq!(read_all(&fs, filler), fits);
+    fs.close().unwrap();
+    assert_clean(&target.snapshot());
+}
+
+#[test]
+fn overwrite_cancelled_halfway_changes_only_data_blocks() {
+    let image = base(512, 4000, 4096);
+    let (target, fs) = mount(image);
+    dir(&fs, ROOT, "first");
+    let before = target.snapshot();
+    let mdb = mdb_of(&before);
+    let free_blocks: Vec<usize> = {
+        let bitmap = &before[3 * 512..];
+        (0..mdb.total_blocks as usize)
+            .filter(|&b| bitmap[b / 8] & (0x80 >> (b % 8)) == 0)
+            .collect()
+    };
+    let readme = fs.lookup(NodeId(16), "ReadMe").unwrap().unwrap();
+    let old = read_all(&fs, readme);
+    // Two pieces of 1 MiB: cancel after the first.
+    let data = vec![9u8; 3 * 1024 * 1024 / 2];
+    let result = fs.overwrite(
+        readme,
+        &mut &data[..],
+        data.len() as u64,
+        &NewTimes::default(),
+        &mut |_| ControlFlow::Break(()),
+    );
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    for at in diff(&before, &target.snapshot()) {
+        let block = at
+            .checked_sub(mdb.alloc_start() as usize)
+            .map(|o| o / 512)
+            .unwrap_or(usize::MAX);
+        assert!(free_blocks.contains(&block), "byte {at} changed");
+    }
+    // The old content is still there, and the volume still works.
+    assert_eq!(read_all(&fs, readme), old);
+    overwrite(&fs, readme, b"after").unwrap();
+    fs.close().unwrap();
+    assert_clean(&target.snapshot());
+}
+
+/// A target that logs every write.
+struct Recorder {
+    inner: MemTarget,
+    writes: std::sync::Mutex<Vec<(u64, Vec<u8>)>>,
+}
+
+impl Recorder {
+    fn new(image: Vec<u8>) -> Self {
+        Self {
+            inner: MemTarget::new(image),
+            writes: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take(&self) -> Vec<(u64, Vec<u8>)> {
+        std::mem::take(&mut *self.writes.lock().unwrap())
+    }
+}
+
+impl BlockSource for Recorder {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+    fn sector_size(&self) -> u32 {
+        self.inner.sector_size()
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> atlas_fs_core::error::Result<()> {
+        self.inner.read_at(offset, buf)
+    }
+}
+
+impl BlockTarget for Recorder {
+    fn write_at(&self, offset: u64, buf: &[u8]) -> atlas_fs_core::error::Result<()> {
+        self.writes.lock().unwrap().push((offset, buf.to_vec()));
+        self.inner.write_at(offset, buf)
+    }
+    fn flush(&self) -> atlas_fs_core::error::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// The indexes of the writes into the bitmap and into the catalog file (the
+/// extents in `mdb`, which must be the master directory block as it stands).
+fn bitmap_and_catalog_writes(writes: &[(u64, Vec<u8>)], mdb: &Mdb) -> (Vec<usize>, Vec<usize>) {
+    let bitmap = mdb.bitmap_offset()..mdb.bitmap_offset() + mdb.bitmap_len();
+    let catalog: Vec<std::ops::Range<u64>> = mdb
+        .ct_extents
+        .iter()
+        .filter(|e| e.block_count > 0)
+        .map(|e| {
+            let start = mdb.alloc_start() + u64::from(e.start_block) * 512;
+            start..start + u64::from(e.block_count) * 512
+        })
+        .collect();
+    let at = |ranges: &[std::ops::Range<u64>]| -> Vec<usize> {
+        writes
+            .iter()
+            .enumerate()
+            .filter(|(_, (offset, _))| ranges.iter().any(|r| r.contains(offset)))
+            .map(|(i, _)| i)
+            .collect()
+    };
+    (at(&[bitmap]), at(&catalog))
+}
+
+#[test]
+fn a_remove_lets_go_of_blocks_only_after_the_catalog_is_written() {
+    let image = base(512, 200, 4096);
+    let target = Arc::new(Recorder::new(image));
+    let fs = mount_writable(target.clone(), opts()).unwrap();
+    let id = file(&fs, NodeId(16), "f", &bytes_of(2000, 1));
+    let mdb = mdb_of(&target.inner.snapshot());
+    target.take();
+    fs.remove(id).unwrap();
+    let writes = target.take();
+    let (bitmap, catalog) = bitmap_and_catalog_writes(&writes, &mdb);
+    assert!(!catalog.is_empty() && !bitmap.is_empty(), "{writes:?}");
+    let last_catalog = *catalog.last().unwrap();
+    assert!(
+        bitmap.iter().all(|&b| b > last_catalog),
+        "a bitmap write before the catalog: bitmap {bitmap:?}, catalog {catalog:?}"
+    );
+    // And the master directory block is the last thing written.
+    assert_eq!(writes.last().unwrap().0, 1024);
+}
+
+#[test]
+fn an_overwrite_takes_new_blocks_first_and_clears_the_old_bits_last() {
+    let image = base(512, 200, 4096);
+    let target = Arc::new(Recorder::new(image));
+    let fs = mount_writable(target.clone(), opts()).unwrap();
+    let id = file(&fs, NodeId(16), "f", &bytes_of(2000, 1));
+    let mdb = mdb_of(&target.inner.snapshot());
+    let old_blocks: Vec<usize> = fs
+        .extents(id, Stream::Data)
+        .unwrap()
+        .iter()
+        .flat_map(|e| {
+            let first = (e.offset - mdb.alloc_start()) as usize / 512;
+            first..first + e.len as usize / 512
+        })
+        .collect();
+    assert_eq!(old_blocks.len(), 4);
+    target.take();
+    overwrite(&fs, id, &bytes_of(3000, 2)).unwrap();
+    let writes = target.take();
+    let (bitmap, catalog) = bitmap_and_catalog_writes(&writes, &mdb);
+    assert!(!catalog.is_empty());
+    let (first_catalog, last_catalog) = (catalog[0], *catalog.last().unwrap());
+    let before: Vec<usize> = bitmap
+        .iter()
+        .copied()
+        .filter(|&i| i < first_catalog)
+        .collect();
+    let after: Vec<usize> = bitmap
+        .iter()
+        .copied()
+        .filter(|&i| i > last_catalog)
+        .collect();
+    assert_eq!(
+        before.len() + after.len(),
+        bitmap.len(),
+        "no bitmap write between the catalog's"
+    );
+    assert!(!before.is_empty() && !after.is_empty());
+    let set = |write: usize, block: usize| {
+        let (offset, bytes) = &writes[write];
+        assert_eq!(*offset, mdb.bitmap_offset(), "the bitmap piece is at 0");
+        bytes[block / 8] & (0x80 >> (block % 8)) != 0
+    };
+    for &block in &old_blocks {
+        assert!(set(before[0], block), "block {block} is let go too early");
+        assert!(
+            !set(*after.last().unwrap(), block),
+            "block {block} is never freed"
+        );
+    }
+    // The new blocks are taken from the first write on.
+    let now = fs.extents(id, Stream::Data).unwrap();
+    for e in &now {
+        let first = (e.offset - mdb.alloc_start()) as usize / 512;
+        for block in first..first + e.len as usize / 512 {
+            assert!(set(before[0], block));
+        }
+    }
+    fs.close().unwrap();
+    assert_clean(&target.inner.snapshot());
+}
+
+// ---------------------------------------------------------------------
 // The outside checker.
 // ---------------------------------------------------------------------
 
@@ -917,7 +1591,7 @@ fn fsck_hfs_accepts_what_the_writer_wrote() {
     // A fresh classic image from mkfs.hfs, made in WSL's own /tmp, then copied.
     let wsl_path = wsl(&format!("wslpath -a '{win}'")).trim().to_owned();
     wsl(&format!(
-        "rm -f /tmp/atlas-c3a-base.img && dd if=/dev/zero of=/tmp/atlas-c3a-base.img bs=1M count=32 2>/dev/null \
+        "rm -f /tmp/atlas-c3a-base.img && dd if=/dev/zero of=/tmp/atlas-c3a-base.img bs=1M count=16 2>/dev/null \
          && mkfs.hfs -h -v AtlasTest /tmp/atlas-c3a-base.img && fsck.hfs -fn /tmp/atlas-c3a-base.img \
          && cp /tmp/atlas-c3a-base.img '{wsl_path}'"
     ));
@@ -986,8 +1660,141 @@ fn fsck_hfs_accepts_what_the_writer_wrote() {
     }
     // Many folders in one place, to split and grow the catalog.
     let many = dir(&fs, ROOT, "Many");
-    for i in 0..2000 {
-        dir(&fs, many, &format!("Folder number {i:04}"));
+    let many_ids: Vec<NodeId> = (0..2000)
+        .map(|i| dir(&fs, many, &format!("Folder number {i:04}")))
+        .collect();
+
+    // ---- rename, move, overwrite, remove ----
+    let bs = {
+        let source = atlas_fs_core::io::file::FileSource::open(&image).unwrap();
+        crate::mdb::read_mdb(&source).unwrap().mdb.block_size as usize
+    };
+    let cont = || |_: u64| ControlFlow::Continue(());
+    let ops = dir(&fs, ROOT, "Ops");
+    let sub = dir(&fs, ops, "Sub");
+    let inner = dir(&fs, sub, "Inner");
+    let empty = dir(&fs, ops, "Empty");
+    let data_a = bytes_of(3000, 1);
+    let data_b = bytes_of(10, 2);
+    let data_c = bytes_of(700, 3);
+    let a = file(&fs, ops, "alpha", &data_a);
+    let b = file(&fs, ops, "Beta", &data_b);
+    let c = file(&fs, inner, "deep", &data_c);
+    // In place, and case only, on files and folders.
+    fs.rename(a, ops, "Alpha two").unwrap();
+    fs.rename(b, ops, "BETA").unwrap();
+    fs.rename(sub, ops, "SUB").unwrap();
+    fs.rename(empty, ops, "EMPTY").unwrap();
+    // Moves: into a subfolder, up to the root and back, folders as well.
+    fs.rename(a, inner, "Alpha moved").unwrap();
+    fs.rename(c, ROOT, "deep in root").unwrap();
+    fs.rename(inner, ROOT, "Inner in root").unwrap();
+    fs.rename(b, ROOT, "Beta in root").unwrap();
+    fs.rename(b, ops, "BETA again").unwrap();
+    fs.rename(inner, ops, "Inner back").unwrap();
+    fs.rename(c, inner, "deep back").unwrap();
+    assert!(matches!(
+        fs.rename(ops, inner, "loop"),
+        Err(Error::ReadOnly { .. })
+    ));
+    // Overwrite: bigger, smaller, empty, bigger again.
+    let big = bytes_of(200_000, 4);
+    fs.overwrite(
+        a,
+        &mut &big[..],
+        big.len() as u64,
+        &NewTimes::default(),
+        &mut cont(),
+    )
+    .unwrap();
+    let small = bytes_of(100, 5);
+    fs.overwrite(
+        a,
+        &mut &small[..],
+        small.len() as u64,
+        &NewTimes::default(),
+        &mut cont(),
+    )
+    .unwrap();
+    fs.overwrite(c, &mut &[][..], 0, &NewTimes::default(), &mut cont())
+        .unwrap();
+    let data_c = Vec::new();
+    // Fragmented free space: 60 one-block files, all but a tail of 24 blocks
+    // taken by a filler, every other one removed.
+    let frag = dir(&fs, ROOT, "Frag");
+    let pads: Vec<NodeId> = (0..60u8)
+        .map(|i| file(&fs, frag, &format!("pad {i:02}"), &vec![i; bs]))
+        .collect();
+    let free_blocks = fs.info().free_bytes.unwrap() as usize / bs;
+    let filler = file(&fs, ROOT, "filler", &vec![7u8; (free_blocks - 24) * bs]);
+    for pad in pads.iter().skip(1).step_by(2) {
+        fs.remove(*pad).unwrap();
+    }
+    // A file grown into the holes has overflow extents; shrunk, it has none.
+    let wide = file(&fs, ops, "wide", b"tiny");
+    let wide_data = bytes_of(40 * bs + 5, 6);
+    fs.overwrite(
+        wide,
+        &mut &wide_data[..],
+        wide_data.len() as u64,
+        &NewTimes::default(),
+        &mut cont(),
+    )
+    .unwrap();
+    let runs = fs.extents(wide, Stream::Data).unwrap().len();
+    assert!(
+        runs > 3,
+        "the file should be fragmented, has {runs} extents"
+    );
+    fs.close().unwrap();
+    {
+        let source: Arc<dyn BlockSource> =
+            Arc::new(atlas_fs_core::io::file::FileSource::open(&image).unwrap());
+        let report = check(source);
+        assert!(report.is_clean(), "our checker, mid-way:\n{report}");
+    }
+    let wide2 = bytes_of(2 * bs, 9);
+    fs.overwrite(
+        wide,
+        &mut &wide2[..],
+        wide2.len() as u64,
+        &NewTimes::default(),
+        &mut cont(),
+    )
+    .unwrap();
+    let wide3 = file(&fs, ops, "wide too", &bytes_of(40 * bs, 7));
+    assert!(fs.extents(wide3, Stream::Data).unwrap().len() > 3);
+    // Remove: the fragmented file, the filler, the rest of the pads and
+    // their folder, an empty folder and half of the many folders.
+    fs.remove(wide3).unwrap();
+    fs.remove(filler).unwrap();
+    for pad in pads.iter().step_by(2) {
+        fs.remove(*pad).unwrap();
+    }
+    fs.remove(frag).unwrap();
+    fs.remove(empty).unwrap();
+    for id in many_ids.iter().step_by(2) {
+        fs.remove(*id).unwrap();
+    }
+    assert!(matches!(fs.remove(many), Err(Error::NotEmpty)));
+    // What should be left of these, by path.
+    let kept = [
+        (inner, "Alpha moved", small.clone(), a),
+        (inner, "deep back", data_c, c),
+        (ops, "BETA again", data_b.clone(), b),
+        (ops, "wide", wide2.clone(), wide),
+    ];
+    for (parent, name, data, node) in &kept {
+        assert_eq!(fs.lookup(*parent, name).unwrap(), Some(*node), "{name}");
+        assert_eq!(&read_all(&fs, *node), data, "{name}");
+    }
+    for (i, id) in many_ids.iter().enumerate() {
+        let name = format!("Folder number {i:04}");
+        let found = fs.lookup(many, &name).unwrap();
+        assert_eq!(found, (i % 2 == 1).then_some(*id), "{name}");
+    }
+    for (parent, name, data, _) in kept {
+        expected.push((parent, name.to_owned(), data));
     }
     fs.close().unwrap();
     drop(fs);
@@ -1082,6 +1889,11 @@ fn a_commit_that_fails_part_way_refuses_everything_after_and_stays_dirty() {
             matches!(result, Err(Error::ReadOnly { .. })),
             "expected ReadOnly, got {result:?}"
         );
+    }
+    // Nothing is allowed any more, and the support says why.
+    let w = fs.write_support(NodeId(16));
+    for allowed in [&w.create, &w.rename, &w.remove, &w.overwrite] {
+        assert!(!allowed.is_yes());
     }
     let image = target.inner.snapshot();
     assert_eq!(mdb_of(&image).attributes & 0x0100, 0, "bit 8 stays clear");

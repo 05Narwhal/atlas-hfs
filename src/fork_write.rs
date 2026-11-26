@@ -338,6 +338,23 @@ fn free_inner<C>(
 where
     C: Fn(&[u8], &[u8]) -> Result<Ordering>,
 {
+    remove_overflow(extents, file_id, fork_type, runs)?;
+    alloc.free(runs)
+}
+
+/// Removes the overflow records of a fork from `extents` without freeing any
+/// block: the records past the third run of `runs` (the whole fork in fork
+/// order), three runs to a record, as [`write_new_fork`] wrote them. The caller
+/// rolls the tree back on an error (a record that is missing).
+pub fn remove_overflow<C>(
+    extents: &mut TreeWriter<C>,
+    file_id: u32,
+    fork_type: ForkType,
+    runs: &[Run],
+) -> Result<()>
+where
+    C: Fn(&[u8], &[u8]) -> Result<Ordering>,
+{
     let on_disk: Vec<HfsExtent> = runs
         .iter()
         .map(|&r| extent_of(r))
@@ -352,7 +369,123 @@ where
             mapped = mapped.saturating_add(u32::from(extent.block_count));
         }
     }
-    alloc.free(runs)
+    Ok(())
+}
+
+/// The blocks of a fork as the volume holds them: every run in fork order and
+/// the keys of the overflow records they came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForkRuns {
+    /// Every run, in fork order.
+    pub runs: Vec<Run>,
+    /// The overflow records read, as extents tree key bytes (after the
+    /// length byte), in the order read.
+    pub overflow_keys: Vec<[u8; 7]>,
+}
+
+fn bad_fork(file_id: u32, what: &'static str) -> Error {
+    Error::Corrupt(Corruption::new(
+        "extents overflow B-tree",
+        Location::Object(u64::from(file_id)),
+        CorruptKind::Other(what),
+    ))
+}
+
+/// Reads the runs of one fork of file `file_id` from its file record's first
+/// three extents (`first`) and the overflow records of `extents`, the writer's
+/// own view of the tree (so a change made earlier in the same operation is
+/// seen). `physical` is the fork's physical size in bytes.
+///
+/// The runs must add up to exactly `physical / block_size` blocks: a size that
+/// is not a whole number of blocks, a record that is missing, one that adds
+/// nothing, or a fork with more blocks than its size says is `Corrupt`. The
+/// loop is bounded by the largest number of records a fork can have.
+pub fn read_fork_runs<C>(
+    extents: &mut TreeWriter<C>,
+    block_size: u32,
+    file_id: u32,
+    fork_type: ForkType,
+    first: &HfsExtentRecord,
+    physical: u32,
+) -> Result<ForkRuns>
+where
+    C: Fn(&[u8], &[u8]) -> Result<Ordering>,
+{
+    let bs = u64::from(block_size);
+    let physical = u64::from(physical);
+    let (total, rest) = match (physical.checked_div(bs), physical.checked_rem(bs)) {
+        (Some(total), Some(rest)) => (total, rest),
+        _ => return Err(bad_fork(file_id, "the block size is zero")),
+    };
+    if rest != 0 {
+        return Err(bad_fork(
+            file_id,
+            "fork size is not a whole number of blocks",
+        ));
+    }
+    let mut runs: Vec<Run> = Vec::new();
+    let mut mapped: u64 = 0;
+    for extent in first {
+        if extent.block_count == 0 {
+            break;
+        }
+        runs.push(Run {
+            start: u32::from(extent.start_block),
+            count: u32::from(extent.block_count),
+        });
+        mapped = mapped.saturating_add(u64::from(extent.block_count));
+    }
+    let mut overflow_keys = Vec::new();
+    let mut guard: u32 = 0;
+    while mapped < total {
+        guard = guard.saturating_add(1);
+        if guard > crate::extents::MAX_EXTENT_RECORDS {
+            return Err(bad_fork(file_id, "fork has too many overflow records"));
+        }
+        let at = u32::try_from(mapped).map_err(|_| bad_fork(file_id, "fork is too long"))?;
+        let (key, _) = overflow_record(file_id, fork_type, at, &[])?;
+        let data = extents
+            .get(&key)?
+            .ok_or_else(|| bad_fork(file_id, "an overflow extent record is missing"))?;
+        let record = crate::extents::parse_extent_record(&data)
+            .ok_or_else(|| bad_fork(file_id, "an overflow extent record is too short"))?;
+        let before = mapped;
+        for extent in &record {
+            if extent.block_count == 0 {
+                break;
+            }
+            runs.push(Run {
+                start: u32::from(extent.start_block),
+                count: u32::from(extent.block_count),
+            });
+            mapped = mapped.saturating_add(u64::from(extent.block_count));
+        }
+        if mapped == before {
+            return Err(bad_fork(file_id, "an overflow extent record is empty"));
+        }
+        overflow_keys.push(key);
+    }
+    if mapped != total {
+        return Err(bad_fork(
+            file_id,
+            "the fork's extents do not add up to its size",
+        ));
+    }
+    Ok(ForkRuns {
+        runs,
+        overflow_keys,
+    })
+}
+
+/// Deletes the overflow records named by `keys` (from [`read_fork_runs`]).
+pub fn remove_overflow_keys<C>(extents: &mut TreeWriter<C>, keys: &[[u8; 7]]) -> Result<()>
+where
+    C: Fn(&[u8], &[u8]) -> Result<Ordering>,
+{
+    for key in keys {
+        extents.delete(key)?;
+    }
+    Ok(())
 }
 
 /// A volume held in memory, wired up enough to exercise the fork writer: the

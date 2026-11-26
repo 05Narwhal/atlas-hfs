@@ -22,9 +22,13 @@
 //! # Commit order
 //!
 //! An operation builds every change in memory, then commits in one step:
-//! data blocks (already written to free blocks) -> flush -> bitmap pieces ->
-//! flush -> extents tree nodes, then catalog nodes (new nodes before the nodes
-//! that point at them) -> flush -> master directory block -> flush. The first
+//! data blocks (already written to free blocks) -> flush -> when blocks were
+//! taken, the bitmap pieces with the taken blocks set and the blocks freed by
+//! the operation still set -> flush -> extents tree nodes, then catalog nodes
+//! (new nodes before the nodes that point at them) -> flush -> when blocks were
+//! freed, the final bitmap pieces -> flush -> master directory block -> flush.
+//! A crash at any point leaves leaked blocks at worst, never a freed block a
+//! record still points at. The first
 //! operation after a mount (or after [`close`](FileSystemWrite::close))
 //! clears the "unmounted cleanly" bit (8) and writes that block before
 //! anything else. `close` flushes, sets bit 8 and writes the master directory
@@ -39,9 +43,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 
 use atlas_fs_core::error::{CorruptKind, Corruption, Error, Location, Result};
 use atlas_fs_core::fs::{
-    AllocationMap, Allowed, DirStream, Extent, FileSystem, FileSystemWrite, Metadata, NewTimes,
-    NodeId, NodeKind, ScanEntry, ScanSummary, Stream, Timestamp, VolumeIdentity, VolumeInfo,
-    WriteSupport,
+    AllocationMap, Allowed, DirBatch, DirStream, Extent, FileSystem, FileSystemWrite, Metadata,
+    NewTimes, NodeId, NodeKind, ScanEntry, ScanSummary, Stream, Timestamp, VolumeIdentity,
+    VolumeInfo, WriteSupport,
 };
 use atlas_fs_core::io::block::{BlockSource, BlockTarget, Slice, WritableSlice};
 use atlas_hfsplus::alloc::{Allocator, Checkpoint, Run};
@@ -49,7 +53,7 @@ use atlas_hfsplus::btree_write::{TreeCheckpoint, TreeWriter, write_dirty_nodes};
 use atlas_hfsplus::extents::{ExtentDescriptor, ForkMap, ForkSource, ForkType, Geometry};
 
 use crate::catalog::{
-    CatalogKey, CatalogRecord, FIRST_USER_ID, FileRecord, FolderRecord, MAX_NAME_LEN,
+    Catalog, CatalogKey, CatalogRecord, FIRST_USER_ID, FileRecord, FolderRecord, MAX_NAME_LEN,
     ROOT_FOLDER_ID, ThreadKind, ThreadRecord, encode_key,
 };
 use crate::encoding::Encoding;
@@ -57,7 +61,8 @@ use crate::extents::{
     CATALOG_FILE_ID, EXTENTS_FILE_ID, EXTENTS_PER_RECORD, HfsExtent, HfsExtentRecord, fork_map,
 };
 use crate::fork_write::{
-    compare_extent_keys, extent_of, free_fork, overflow_record, runs_of, write_new_fork,
+    compare_extent_keys, extent_of, overflow_record, read_fork_runs, remove_overflow_keys, runs_of,
+    write_new_fork,
 };
 use crate::mdb::{MDB_OFFSET, Mdb, MdbCopy, SECTOR, alternate_offset, read_mdb};
 use crate::order::compare_catalog_keys;
@@ -209,13 +214,76 @@ struct Snapshot {
 }
 
 /// A folder found through its thread.
+#[derive(Clone)]
 struct Folder {
     id: u32,
     /// The key of its own record: parent id and name.
     key_parent: u32,
     key_name: Vec<u8>,
     rec: FolderRecord,
+    /// Its thread record, as stored.
+    thread: ThreadRecord,
 }
+
+/// A file found through its thread, or by a scan of the catalog when it has
+/// none (Mac OS wrote such files).
+struct FileItem {
+    id: u32,
+    /// The key of its own record: parent id and name.
+    key_parent: u32,
+    key_name: Vec<u8>,
+    rec: FileRecord,
+    /// Its thread record, when it has one.
+    thread: Option<ThreadRecord>,
+}
+
+/// What a node is, for the operations that change or remove it.
+enum Item {
+    Folder(Folder),
+    File(FileItem),
+}
+
+impl Item {
+    /// The parent folder id and name bytes of the item's own record.
+    fn key(&self) -> (u32, &[u8]) {
+        match self {
+            Self::Folder(f) => (f.key_parent, &f.key_name),
+            Self::File(f) => (f.key_parent, &f.key_name),
+        }
+    }
+
+    fn record(&self) -> CatalogRecord {
+        match self {
+            Self::Folder(f) => CatalogRecord::Folder(f.rec),
+            Self::File(f) => CatalogRecord::File(f.rec),
+        }
+    }
+
+    fn thread(&self) -> Option<&ThreadRecord> {
+        match self {
+            Self::Folder(f) => Some(&f.thread),
+            Self::File(f) => f.thread.as_ref(),
+        }
+    }
+}
+
+/// How the valence of a folder changes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Valence {
+    /// Only the modification date.
+    Same,
+    /// One item added.
+    Add,
+    /// One item removed.
+    Sub,
+}
+
+/// Why the root cannot be renamed, moved or removed.
+const ROOT_REASON: &str = "the root folder of a volume cannot be renamed, moved or deleted";
+/// Why a locked file cannot be changed.
+const LOCKED_REASON: &str = "the file is locked";
+/// The most steps up the folder tree a move looks at before it gives up.
+const MAX_ANCESTORS: u32 = 65_536;
 
 /// The writer state, behind the mount's mutex.
 struct Volume {
@@ -555,21 +623,37 @@ impl Volume {
         let mut guard = reader.write().unwrap_or_else(PoisonError::into_inner);
         // Data blocks first.
         self.target.flush()?;
-        // The bitmap.
         let base = self.meta.mdb.bitmap_offset();
-        for (offset, bytes) in self.alloc.dirty_pieces() {
-            let at = base
-                .checked_add(offset)
-                .ok_or_else(|| Error::unsupported("bitmap offset overflows"))?;
-            self.target.write_at(at, bytes)?;
+        let allocated = self.alloc.allocated_since_clean();
+        let freed = self.alloc.freed_since_clean();
+        // The bitmap with the new blocks taken and the old ones still held:
+        // a crash after this leaks blocks at worst. (With no frees it is the
+        // final bitmap.)
+        if allocated {
+            for (offset, bytes) in self.alloc.dirty_pieces_before_frees() {
+                let at = base
+                    .checked_add(offset)
+                    .ok_or_else(|| Error::unsupported("bitmap offset overflows"))?;
+                self.target.write_at(at, &bytes)?;
+            }
+            self.target.flush()?;
         }
-        self.target.flush()?;
         // The trees: extents first (a catalog record may need its records).
         let xt_map = self.meta.xt.map(self.meta.geometry)?;
         write_dirty_nodes(&self.meta.area, &xt_map, &self.extents.dirty_nodes())?;
         let ct_map = self.meta.ct.map(self.meta.geometry)?;
         write_dirty_nodes(&self.meta.area, &ct_map, &self.catalog.dirty_nodes())?;
         self.target.flush()?;
+        // Only now are freed blocks let go: no record points at them any more.
+        if freed {
+            for (offset, bytes) in self.alloc.dirty_pieces() {
+                let at = base
+                    .checked_add(offset)
+                    .ok_or_else(|| Error::unsupported("bitmap offset overflows"))?;
+                self.target.write_at(at, bytes)?;
+            }
+            self.target.flush()?;
+        }
         // The master directory block.
         let now = self.now();
         self.meta.mdb.free_blocks =
@@ -638,14 +722,19 @@ impl Volume {
             Some(CatalogRecord::FileThread(_)) => {
                 return Err(Error::NotADirectory { node: node.0 });
             }
+            None if id >= FIRST_USER_ID && self.threadless_file(id)?.is_some() => {
+                // A file Mac OS wrote without a thread.
+                return Err(Error::NotADirectory { node: node.0 });
+            }
             _ => return Err(Error::NotFound { node: node.0 }),
         };
         match self.get_record(thread.parent_id, &thread.name)? {
             Some(CatalogRecord::Folder(rec)) if rec.folder_id == id => Ok(Folder {
                 id,
                 key_parent: thread.parent_id,
-                key_name: thread.name,
+                key_name: thread.name.clone(),
                 rec,
+                thread,
             }),
             Some(CatalogRecord::File(_)) => Err(Error::NotADirectory { node: node.0 }),
             _ => Err(corrupt_kind(CorruptKind::Other(
@@ -881,16 +970,408 @@ impl Volume {
         Ok(NodeId(u64::from(id)))
     }
 
-    /// Frees a fork again (used by later operations).
-    #[allow(dead_code)]
-    fn free_fork_runs(&mut self, file_id: u32, runs: &[Run]) -> Result<()> {
-        free_fork(
+    // ---- looking items up ----
+
+    /// A file record with no thread: found by walking the catalog's leaves
+    /// for the record that carries `id`. Slow (the whole catalog in the worst
+    /// case), and only used for files Mac OS wrote without a thread.
+    fn threadless_file(&mut self, id: u32) -> Result<Option<FileItem>> {
+        let mut found: Option<(u32, Vec<u8>, FileRecord)> = None;
+        self.catalog.scan(&mut |key, data| {
+            if let Ok(rec) = FileRecord::parse(data)
+                && rec.file_id == id
+                && let Some(k) = CatalogKey::parse(key)
+            {
+                found = Some((k.parent_id, k.name.to_vec(), rec));
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        })?;
+        Ok(found.map(|(key_parent, key_name, rec)| FileItem {
+            id,
+            key_parent,
+            key_name,
+            rec,
+            thread: None,
+        }))
+    }
+
+    /// The folder or file `node`, found through its thread (a file without
+    /// one through a scan).
+    fn item(&mut self, node: NodeId) -> Result<Item> {
+        let id = cnid(node)?;
+        match self.get_record(id, b"")? {
+            Some(CatalogRecord::FolderThread(_)) => self.folder(node).map(Item::Folder),
+            Some(CatalogRecord::FileThread(thread)) => {
+                match self.get_record(thread.parent_id, &thread.name)? {
+                    Some(CatalogRecord::File(rec)) if rec.file_id == id => {
+                        Ok(Item::File(FileItem {
+                            id,
+                            key_parent: thread.parent_id,
+                            key_name: thread.name.clone(),
+                            rec,
+                            thread: Some(thread),
+                        }))
+                    }
+                    _ => Err(corrupt_kind(CorruptKind::Other(
+                        "file thread names a record that is not the file",
+                    ))),
+                }
+            }
+            Some(_) => Err(corrupt_kind(CorruptKind::Other(
+                "the record at (id, \"\") is not a thread",
+            ))),
+            None if id < FIRST_USER_ID => Err(Error::NotFound { node: node.0 }),
+            None => self
+                .threadless_file(id)?
+                .map(Item::File)
+                .ok_or(Error::NotFound { node: node.0 }),
+        }
+    }
+
+    /// Refuses (with a reason) an item that must not be changed: the root and
+    /// a locked file.
+    fn check_changeable(item: &Item) -> Result<()> {
+        match item {
+            Item::Folder(f) if f.id == ROOT_FOLDER_ID => Err(refuse(ROOT_REASON)),
+            Item::File(f) if f.rec.locked() => Err(refuse(LOCKED_REASON)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Fails when folder `moving` is `target` or one of its ancestors, so
+    /// moving it into `target` would put it inside itself. Walks the folder
+    /// threads up from `target`; bounded by [`MAX_ANCESTORS`] and by a repeated
+    /// id (a loop in a damaged catalog is `Corrupt`).
+    fn check_not_inside(&mut self, moving: u32, target: u32) -> Result<()> {
+        let mut seen = std::collections::HashSet::new();
+        let mut cur = target;
+        for _ in 0..MAX_ANCESTORS {
+            if cur == moving {
+                return Err(refuse(
+                    "a folder cannot be moved into itself or one of its own subfolders",
+                ));
+            }
+            if cur == ROOT_FOLDER_ID {
+                return Ok(());
+            }
+            if !seen.insert(cur) {
+                return Err(corrupt_kind(CorruptKind::Other(
+                    "the folder tree has a loop",
+                )));
+            }
+            cur = match self.get_record(cur, b"")? {
+                Some(CatalogRecord::FolderThread(t)) => t.parent_id,
+                _ => {
+                    return Err(corrupt_kind(CorruptKind::Other(
+                        "a folder has no folder thread",
+                    )));
+                }
+            };
+        }
+        Err(corrupt_kind(CorruptKind::LimitExceeded {
+            what: "folder depth",
+            limit: u64::from(MAX_ANCESTORS),
+        }))
+    }
+
+    // ---- editing catalog records ----
+
+    /// Rewrites the record at `key` as `new_key` (which compares equal) with
+    /// `data`.
+    fn replace_record(&mut self, key: &[u8], new_key: &[u8], data: &[u8]) -> Result<()> {
+        self.catalog.replace(key, new_key, data, &mut |min| {
+            grow_catalog_file(&mut self.alloc, &mut self.meta, &mut self.extents, min)
+        })
+    }
+
+    /// The valence and modification date of `folder` after `change`.
+    fn touch_folder(&mut self, folder: &Folder, change: Valence, now: u32) -> Result<()> {
+        let mut rec = folder.rec;
+        rec.valence = match change {
+            Valence::Same => rec.valence,
+            Valence::Add => rec
+                .valence
+                .checked_add(1)
+                .ok_or_else(|| Error::unsupported("a folder holds at most 65,535 items"))?,
+            Valence::Sub => rec.valence.checked_sub(1).ok_or_else(|| {
+                corrupt_kind(CorruptKind::Other("a folder's valence is already zero"))
+            })?,
+        };
+        rec.modified = now;
+        let key = encode_key(folder.key_parent, &folder.key_name);
+        let key = key.get(1..).unwrap_or(&[]);
+        let data = CatalogRecord::Folder(rec).encode();
+        self.replace_record(key, key, &data)
+    }
+
+    /// `drNmFls` / `drNmRtDirs` after an item moved into (`add`) or out of the
+    /// root.
+    fn count_in_root(&mut self, is_dir: bool, add: bool) -> Result<()> {
+        let mdb = &mut self.meta.mdb;
+        let counter = if is_dir {
+            &mut mdb.root_dir_count
+        } else {
+            &mut mdb.root_file_count
+        };
+        let next = if add {
+            counter.checked_add(1)
+        } else {
+            counter.checked_sub(1)
+        };
+        *counter = next.ok_or_else(|| {
+            corrupt_kind(CorruptKind::Other(
+                "a counter of the items in the root over- or underflows",
+            ))
+        })?;
+        Ok(())
+    }
+
+    /// `drFilCnt` / `drDirCnt` after an item was removed.
+    fn count_removed(&mut self, is_dir: bool) -> Result<()> {
+        let mdb = &mut self.meta.mdb;
+        let counter = if is_dir {
+            &mut mdb.dir_count
+        } else {
+            &mut mdb.file_count
+        };
+        *counter = counter.checked_sub(1).ok_or_else(|| {
+            corrupt_kind(CorruptKind::Other(
+                "a counter of the volume's items is already zero",
+            ))
+        })?;
+        Ok(())
+    }
+
+    // ---- rename, remove, overwrite ----
+
+    /// Whether renaming `node` to `new_name` in `new_parent` changes nothing:
+    /// the same folder and the same stored name. Refuses the root.
+    fn rename_is_noop(&mut self, node: NodeId, new_parent: NodeId, new_name: &str) -> Result<bool> {
+        let item = self.item(node)?;
+        if matches!(&item, Item::Folder(f) if f.id == ROOT_FOLDER_ID) {
+            return Err(refuse(ROOT_REASON));
+        }
+        let bytes = self.encode_name(new_name)?;
+        let (parent, name) = item.key();
+        Ok(u64::from(parent) == new_parent.0 && name == bytes.as_slice())
+    }
+
+    fn do_rename(&mut self, node: NodeId, new_parent: NodeId, new_name: &str) -> Result<()> {
+        let item = self.item(node)?;
+        Self::check_changeable(&item)?;
+        let dest = self.folder(new_parent)?;
+        let new_bytes = self.encode_name(new_name)?;
+        let id = cnid(node)?;
+        let (old_parent, old_name) = {
+            let (parent, name) = item.key();
+            (parent, name.to_vec())
+        };
+        let is_dir = matches!(item, Item::Folder(_));
+        if is_dir {
+            self.check_not_inside(id, dest.id)?;
+        }
+        // A name the catalog already has in the folder, unless it is this
+        // very item under another spelling (a case-only rename).
+        if let Some(existing) = self.get_record(dest.id, &new_bytes)? {
+            let existing_id = match existing {
+                CatalogRecord::Folder(f) => f.folder_id,
+                CatalogRecord::File(f) => f.file_id,
+                _ => {
+                    return Err(corrupt_kind(CorruptKind::Other(
+                        "a thread record has a name key",
+                    )));
+                }
+            };
+            if existing_id != id {
+                return Err(Error::AlreadyExists {
+                    name: new_name.to_owned(),
+                });
+            }
+        }
+        let old_folder = if dest.id == old_parent {
+            dest.clone()
+        } else {
+            self.folder(NodeId(u64::from(old_parent)))?
+        };
+        self.ensure_dirty()?;
+        let now = self.now();
+
+        let old_key = encode_key(old_parent, &old_name);
+        let old_key = old_key.get(1..).unwrap_or(&[]).to_vec();
+        let new_key = encode_key(dest.id, &new_bytes);
+        let new_key = new_key.get(1..).unwrap_or(&[]).to_vec();
+        let record = item.record();
+        let same_slot = dest.id == old_parent
+            && compare_catalog_key_bytes(&old_key, &new_key)? == Ordering::Equal;
+        if same_slot {
+            self.replace_record(&old_key, &new_key, &record.encode())?;
+        } else {
+            self.catalog.delete(&old_key)?;
+            self.insert_record(dest.id, &new_bytes, &record, new_name)?;
+        }
+        if let Some(thread) = item.thread() {
+            let mut moved = thread.clone();
+            moved.parent_id = dest.id;
+            moved.name = new_bytes;
+            let data = match thread.kind {
+                ThreadKind::Folder => CatalogRecord::FolderThread(moved),
+                ThreadKind::File => CatalogRecord::FileThread(moved),
+            }
+            .encode();
+            let key = encode_key(id, b"");
+            let key = key.get(1..).unwrap_or(&[]);
+            self.replace_record(key, key, &data)?;
+        }
+        if dest.id == old_parent {
+            self.touch_folder(&dest, Valence::Same, now)?;
+        } else {
+            self.touch_folder(&old_folder, Valence::Sub, now)?;
+            self.touch_folder(&dest, Valence::Add, now)?;
+            if old_parent == ROOT_FOLDER_ID {
+                self.count_in_root(is_dir, false)?;
+            }
+            if dest.id == ROOT_FOLDER_ID {
+                self.count_in_root(is_dir, true)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The runs of a fork of `file`, read through the extents tree writer.
+    fn runs_of_fork(
+        &mut self,
+        file: &FileRecord,
+        fork_type: ForkType,
+    ) -> Result<crate::fork_write::ForkRuns> {
+        let (first, physical) = match fork_type {
+            ForkType::Data => (&file.data_extents, file.data_physical),
+            ForkType::Resource => (&file.rsrc_extents, file.rsrc_physical),
+        };
+        read_fork_runs(
+            &mut self.extents,
+            self.meta.geometry.block_size,
+            file.file_id,
+            fork_type,
+            first,
+            physical,
+        )
+    }
+
+    fn do_remove(&mut self, node: NodeId, reader_catalog: &Catalog) -> Result<()> {
+        let item = self.item(node)?;
+        Self::check_changeable(&item)?;
+        let (parent_id, key_name) = {
+            let (parent, name) = item.key();
+            (parent, name.to_vec())
+        };
+        let forks = match &item {
+            Item::Folder(f) => {
+                // The valence, and the catalog itself: no record may have this
+                // folder as its parent.
+                if f.rec.valence != 0 {
+                    return Err(Error::NotEmpty);
+                }
+                let mut listing = reader_catalog.list(f.id)?;
+                let mut batch = DirBatch::new();
+                listing.next_batch(&mut batch, 1)?;
+                if batch.iter().next().is_some() {
+                    return Err(Error::NotEmpty);
+                }
+                None
+            }
+            Item::File(f) => {
+                let data = self.runs_of_fork(&f.rec, ForkType::Data)?;
+                let rsrc = self.runs_of_fork(&f.rec, ForkType::Resource)?;
+                Some((data, rsrc))
+            }
+        };
+        let parent = self.folder(NodeId(u64::from(parent_id)))?;
+        self.ensure_dirty()?;
+        let now = self.now();
+
+        let id = cnid(node)?;
+        if let Some((data, rsrc)) = &forks {
+            remove_overflow_keys(&mut self.extents, &data.overflow_keys)?;
+            remove_overflow_keys(&mut self.extents, &rsrc.overflow_keys)?;
+        }
+        let key = encode_key(parent_id, &key_name);
+        self.catalog.delete(key.get(1..).unwrap_or(&[]))?;
+        if item.thread().is_some() {
+            let key = encode_key(id, b"");
+            self.catalog.delete(key.get(1..).unwrap_or(&[]))?;
+        }
+        self.touch_folder(&parent, Valence::Sub, now)?;
+        let is_dir = forks.is_none();
+        self.count_removed(is_dir)?;
+        if parent_id == ROOT_FOLDER_ID {
+            self.count_in_root(is_dir, false)?;
+        }
+        // The blocks last: the records that pointed at them are gone.
+        if let Some((data, rsrc)) = &forks {
+            self.alloc.free(&data.runs)?;
+            self.alloc.free(&rsrc.runs)?;
+        }
+        Ok(())
+    }
+
+    fn do_overwrite(
+        &mut self,
+        node: NodeId,
+        data: &mut dyn Read,
+        len: u64,
+        times: &NewTimes,
+        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Result<()> {
+        let item = self.item(node)?;
+        Self::check_changeable(&item)?;
+        let Item::File(file) = item else {
+            return Err(refuse("folders have no data to overwrite"));
+        };
+        let geometry = self.meta.geometry;
+        let bs = u64::from(geometry.block_size);
+        let blocks = len.div_ceil(bs.max(1));
+        let physical = blocks.saturating_mul(bs);
+        let free = u64::from(self.alloc.free_blocks());
+        // The old blocks are freed last, so they do not count.
+        if u32::try_from(physical).is_err() || blocks > free {
+            return Err(Error::NoSpace {
+                needed: blocks,
+                free,
+                what: "volume full",
+            });
+        }
+        let old = self.runs_of_fork(&file.rec, ForkType::Data)?;
+        self.ensure_dirty()?;
+
+        remove_overflow_keys(&mut self.extents, &old.overflow_keys)?;
+        // Fresh blocks: the old ones are still marked used.
+        let area = self.meta.area.clone();
+        let fork = write_new_fork(
+            &area,
+            geometry,
             &mut self.alloc,
             &mut self.extents,
-            file_id,
+            file.id,
             ForkType::Data,
-            runs,
-        )
+            data,
+            len,
+            progress,
+            &mut |alloc, min| grow_extents_file(alloc, &mut self.meta, min),
+        )?;
+        self.alloc.free(&old.runs)?;
+
+        let now = self.now();
+        let modified = times.modified.map_or(now, |t| self.hfs_seconds(t));
+        let too_large = || Error::unsupported("file too large for classic HFS");
+        let mut rec = file.rec;
+        rec.data_extents = fork.first;
+        rec.data_logical = u32::try_from(fork.logical_size).map_err(|_| too_large())?;
+        rec.data_physical = u32::try_from(fork.physical_size).map_err(|_| too_large())?;
+        rec.modified = modified;
+        let key = encode_key(file.key_parent, &file.key_name);
+        let key = key.get(1..).unwrap_or(&[]);
+        self.replace_record(key, key, &CatalogRecord::File(rec).encode())
     }
 
     fn close(&mut self) -> Result<()> {
@@ -1132,8 +1613,6 @@ impl HfsWrite {
     }
 }
 
-const NOT_YET: &str = "not supported yet";
-
 impl FileSystem for HfsWrite {
     fn info(&self) -> VolumeInfo {
         self.read().info()
@@ -1182,6 +1661,16 @@ impl FileSystem for HfsWrite {
 
 impl FileSystemWrite for HfsWrite {
     fn write_support(&self, node: NodeId) -> WriteSupport {
+        // A running operation holds the lock: it is not a failed writer, and
+        // the answer must not wait for it.
+        let failed = match self.volume.try_lock() {
+            Ok(volume) => volume.failed,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().failed,
+            Err(std::sync::TryLockError::WouldBlock) => false,
+        };
+        if failed {
+            return WriteSupport::none(FAILED_REASON);
+        }
         let reader = self.read();
         let meta = match reader.metadata(node) {
             Ok(meta) => meta,
@@ -1189,24 +1678,30 @@ impl FileSystemWrite for HfsWrite {
         };
         let no = |reason: &'static str| Allowed::No(Cow::Borrowed(reason));
         match meta.kind {
-            NodeKind::Directory => WriteSupport {
-                create: Allowed::Yes,
-                rename: no(NOT_YET),
-                remove: no(NOT_YET),
-                overwrite: no("folders have no data to overwrite"),
-            },
+            NodeKind::Directory => {
+                let root = node.0 == u64::from(ROOT_FOLDER_ID);
+                let change = || if root { no(ROOT_REASON) } else { Allowed::Yes };
+                WriteSupport {
+                    create: Allowed::Yes,
+                    rename: change(),
+                    remove: change(),
+                    overwrite: no("folders have no data to overwrite"),
+                }
+            }
             _ => {
                 let locked = reader.file_of(node).is_ok_and(|f| f.locked());
-                let reason = if locked {
-                    "the file is locked"
-                } else {
-                    NOT_YET
+                let change = || {
+                    if locked {
+                        no(LOCKED_REASON)
+                    } else {
+                        Allowed::Yes
+                    }
                 };
                 WriteSupport {
                     create: no("only folders can hold items"),
-                    rename: no(reason),
-                    remove: no(reason),
-                    overwrite: no(reason),
+                    rename: change(),
+                    remove: change(),
+                    overwrite: change(),
                 }
             }
         }
@@ -1236,21 +1731,38 @@ impl FileSystemWrite for HfsWrite {
 
     fn overwrite(
         &self,
-        _node: NodeId,
-        _data: &mut dyn Read,
-        _len: u64,
-        _times: &NewTimes,
-        _progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+        node: NodeId,
+        data: &mut dyn Read,
+        len: u64,
+        times: &NewTimes,
+        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
     ) -> Result<()> {
-        Err(Error::unsupported(NOT_YET))
+        let mut volume = self.lock();
+        volume.transact(&self.reader, &self.source, |v| {
+            v.do_overwrite(node, data, len, times, progress)
+        })
     }
 
-    fn rename(&self, _node: NodeId, _new_parent: NodeId, _new_name: &str) -> Result<()> {
-        Err(Error::unsupported(NOT_YET))
+    fn rename(&self, node: NodeId, new_parent: NodeId, new_name: &str) -> Result<()> {
+        let mut volume = self.lock();
+        if volume.failed {
+            return Err(refuse(FAILED_REASON));
+        }
+        // The same folder and name: nothing to write, not even a commit.
+        if volume.rename_is_noop(node, new_parent, new_name)? {
+            return Ok(());
+        }
+        volume.transact(&self.reader, &self.source, |v| {
+            v.do_rename(node, new_parent, new_name)
+        })
     }
 
-    fn remove(&self, _node: NodeId) -> Result<()> {
-        Err(Error::unsupported(NOT_YET))
+    fn remove(&self, node: NodeId) -> Result<()> {
+        let mut volume = self.lock();
+        // The reader shows the last commit, which is the state now: every
+        // operation commits before the lock is released.
+        let catalog = self.read().catalog.clone();
+        volume.transact(&self.reader, &self.source, |v| v.do_remove(node, &catalog))
     }
 
     fn check_name(&self, parent: NodeId, name: &str) -> Result<()> {
