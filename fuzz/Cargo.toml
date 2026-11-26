@@ -30,6 +30,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "hfs_blocks"
+path = "fuzz_targets/hfs_blocks.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "hfs_write"
 path = "fuzz_targets/hfs_write.rs"
 test = false

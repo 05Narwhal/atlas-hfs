@@ -460,7 +460,7 @@ fn read_copy(source: &dyn BlockSource, offset: u64) -> Result<Mdb> {
 
 /// Where the alternate block of a source of `len` bytes is: the
 /// second-to-last whole sector, if that is past the primary.
-fn alternate_offset(len: u64) -> Option<u64> {
+pub(crate) fn alternate_offset(len: u64) -> Option<u64> {
     (len / SECTOR)
         .checked_sub(2)?
         .checked_mul(SECTOR)

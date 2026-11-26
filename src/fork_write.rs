@@ -24,7 +24,7 @@ use std::ops::ControlFlow;
 use atlas_fs_core::error::{CorruptKind, Corruption, Error, IoContext, Location, Result};
 use atlas_fs_core::io::block::BlockTarget;
 use atlas_hfsplus::alloc::{Allocator, Run};
-use atlas_hfsplus::btree_write::{Grow, TreeWriter};
+use atlas_hfsplus::btree_write::{TreeWriter, no_growth};
 use atlas_hfsplus::extents::{ForkMap, ForkType, Geometry};
 
 use crate::extents::{
@@ -34,6 +34,17 @@ use crate::extents::{
 
 /// Most runs one fork may use (design §3.1). More is "too fragmented".
 pub const MAX_RUNS: usize = 512;
+
+/// The growth hook of [`write_new_fork`]: asked for `min_bytes` more room in
+/// the extents overflow tree file, with the allocator it must take the blocks
+/// from (the fork writer holds the allocator, so it hands it on). Returns the
+/// tree file's new length in bytes.
+pub type GrowWith<'a> = &'a mut dyn FnMut(&mut Allocator, u64) -> Result<u64>;
+
+/// The growth hook for a tree that cannot grow: always `NoSpace`.
+pub fn no_growth_with(_alloc: &mut Allocator, min_bytes: u64) -> Result<u64> {
+    no_growth(min_bytes)
+}
 
 /// Bytes streamed to the target per write.
 pub const PIECE: usize = 1 << 20;
@@ -92,7 +103,7 @@ fn too_big() -> Error {
 }
 
 /// A run as an on-disk extent: both fields are 16 bits.
-fn extent_of(run: Run) -> Result<HfsExtent> {
+pub(crate) fn extent_of(run: Run) -> Result<HfsExtent> {
     Ok(HfsExtent {
         start_block: u16::try_from(run.start).map_err(|_| too_big())?,
         block_count: u16::try_from(run.count).map_err(|_| too_big())?,
@@ -102,7 +113,7 @@ fn extent_of(run: Run) -> Result<HfsExtent> {
 /// The overflow record for `extents` (up to three), keyed by `first_block`,
 /// the fork-relative block it starts at: the key bytes after the length byte
 /// and the 12 data bytes.
-fn overflow_record(
+pub(crate) fn overflow_record(
     file_id: u32,
     fork_type: ForkType,
     first_block: u32,
@@ -151,7 +162,7 @@ pub fn write_new_fork<C>(
     data: &mut dyn Read,
     len: u64,
     progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
-    grow: Grow<'_>,
+    grow: GrowWith<'_>,
 ) -> Result<NewFork>
 where
     C: Fn(&[u8], &[u8]) -> Result<Ordering>,
@@ -176,7 +187,7 @@ pub fn write_new_fork_in<C>(
     data: &mut dyn Read,
     len: u64,
     progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
-    grow: Grow<'_>,
+    grow: GrowWith<'_>,
     piece: usize,
 ) -> Result<NewFork>
 where
@@ -205,7 +216,7 @@ fn write_inner<C>(
     data: &mut dyn Read,
     len: u64,
     progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
-    grow: Grow<'_>,
+    grow: GrowWith<'_>,
     piece: usize,
 ) -> Result<NewFork>
 where
@@ -237,7 +248,7 @@ where
             }
         } else {
             let (key, record) = overflow_record(file_id, fork_type, mapped, chunk)?;
-            extents.insert(&key, &record, &mut *grow)?;
+            extents.insert(&key, &record, &mut |min| grow(&mut *alloc, min))?;
         }
         for extent in chunk {
             mapped = mapped.saturating_add(u32::from(extent.block_count));
@@ -560,7 +571,7 @@ mod tests {
     use super::testing::*;
     use super::*;
     use crate::test_volume::{FileSpec, VolumeBuilder, fork_bytes};
-    use atlas_hfsplus::btree_write::{no_growth, verify_tree};
+    use atlas_hfsplus::btree_write::verify_tree;
 
     const BS: u32 = 2048;
     /// File id the tests give their new forks.
@@ -622,7 +633,7 @@ mod tests {
             &mut &bytes[..],
             bytes.len() as u64,
             &mut |_| ControlFlow::Continue(()),
-            &mut no_growth,
+            &mut no_growth_with,
         )
     }
 
@@ -771,7 +782,7 @@ mod tests {
                         ControlFlow::Continue(())
                     }
                 },
-                &mut no_growth,
+                &mut no_growth_with,
                 BS as usize,
             );
             assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
@@ -888,7 +899,7 @@ mod tests {
             &mut &bytes[..BS as usize],
             bytes.len() as u64,
             &mut |_| ControlFlow::Continue(()),
-            &mut no_growth,
+            &mut no_growth_with,
         );
         assert!(matches!(result, Err(Error::Io { .. })), "{result:?}");
         assert_eq!(v.alloc.free_blocks(), free);

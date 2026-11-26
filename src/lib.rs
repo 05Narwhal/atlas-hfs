@@ -18,7 +18,9 @@
 //! [`ParentMap`] that `metadata` falls back on.
 //!
 //! Damaged input is an error, never a panic: every length, offset and count
-//! read from the disk is checked before use. The volume is read-only.
+//! read from the disk is checked before use. [`mount`] gives a read-only
+//! volume; [`mount_writable`] gives one that can create folders and files
+//! ([`write`]), and [`check`] verifies a volume's structure ([`check`](mod@check)).
 //!
 //! ```no_run
 //! use std::path::Path;
@@ -92,7 +94,11 @@ use encoding::Encoding;
 use extents::{CATALOG_FILE_ID, EXTENTS_FILE_ID, fork_map};
 use mdb::{Mdb, block_area, read_mdb};
 
+pub use check::{CheckReport, check};
+pub use write::{HfsWrite, WriteOptions, mount_writable, mount_writable_with};
+
 pub mod catalog;
+pub mod check;
 pub mod encoding;
 pub mod extents;
 pub mod fork_write;
@@ -105,6 +111,9 @@ mod scan;
 #[doc(hidden)]
 #[allow(missing_docs)]
 pub mod test_volume;
+pub mod write;
+#[cfg(test)]
+mod write_tests;
 
 /// A mounted classic HFS volume.
 pub struct Hfs {

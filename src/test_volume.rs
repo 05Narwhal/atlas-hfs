@@ -316,6 +316,7 @@ pub struct VolumeBuilder {
     name: Vec<u8>,
     block_size: u32,
     catalog_fragments: usize,
+    spare_blocks: u32,
     root_thread: bool,
     items: Vec<Item>,
 }
@@ -328,6 +329,7 @@ impl VolumeBuilder {
             name: roman(name),
             block_size: DEFAULT_BLOCK_SIZE,
             catalog_fragments: DEFAULT_CATALOG_FRAGMENTS,
+            spare_blocks: SPARE_BLOCKS,
             root_thread: true,
             items: Vec::new(),
         }
@@ -344,6 +346,13 @@ impl VolumeBuilder {
     /// More than three put its extra extents in the overflow tree.
     pub fn catalog_fragments(&mut self, n: usize) -> &mut Self {
         self.catalog_fragments = n;
+        self
+    }
+
+    /// Free blocks left after the last fork (default 2), for volumes a
+    /// writer is to fill.
+    pub fn spare_blocks(&mut self, n: u32) -> &mut Self {
+        self.spare_blocks = n;
         self
     }
 
@@ -820,7 +829,7 @@ fn build(b: &VolumeBuilder) -> Built {
     let extents_runs = alloc.runs(blocks_of(extents_tree.len() as u64, bs), 1);
     assert!(extents_runs.len() <= EXTENTS_PER_RECORD);
 
-    let total_blocks = alloc.next + SPARE_BLOCKS;
+    let total_blocks = alloc.next + b.spare_blocks;
     assert!(total_blocks <= u32::from(u16::MAX), "volume too large");
     let used_blocks: u32 = alloc.used.iter().map(|r| r.1).sum();
 
