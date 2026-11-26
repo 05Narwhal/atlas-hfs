@@ -98,6 +98,7 @@ pub mod extents;
 #[cfg(test)]
 mod fuzz_seeds;
 pub mod mdb;
+pub mod order;
 mod scan;
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
