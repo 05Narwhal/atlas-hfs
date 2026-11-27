@@ -13,7 +13,7 @@ libfuzzer-sys = "0.4"
 # The test volume builder and the in-memory volume the write target uses.
 atlas-hfs = { path = "..", features = ["test-util"] }
 atlas-hfsplus = { path = "../../atlas-hfsplus", features = ["test-util"] }
-atlas-fs-core = { version = "26.0.2-a", path = "../../atlas-fs-core" }
+atlas-fs-core = { version = "26.0.3-a", path = "../../atlas-fs-core" }
 
 # Keeps the fuzz crate out of the library's own build.
 [workspace]
