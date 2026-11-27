@@ -582,9 +582,9 @@ fn the_same_with_larger_allocation_blocks() {
 
 #[test]
 fn a_full_catalog_stops_with_no_space_and_keeps_the_volume_sound() {
-    // One-block clumps and a fragmented catalog: the extents file cannot hold
-    // the catalog's extents for long, so the tree stops growing.
-    let image = base(512, 3000, 512);
+    // A small volume with one-block clumps: the catalog grows a block at a
+    // time (so in pieces) until the volume has no block left.
+    let image = base(512, 300, 512);
     let (target, fs) = mount(image);
     let mut made = Vec::new();
     let mut stopped = None;
@@ -1660,7 +1660,7 @@ fn fsck_hfs_accepts_what_the_writer_wrote() {
     }
     // Many folders in one place, to split and grow the catalog.
     let many = dir(&fs, ROOT, "Many");
-    let many_ids: Vec<NodeId> = (0..2000)
+    let many_ids: Vec<NodeId> = (0..3500)
         .map(|i| dir(&fs, many, &format!("Folder number {i:04}")))
         .collect();
 
@@ -1810,6 +1810,12 @@ fn fsck_hfs_accepts_what_the_writer_wrote() {
     };
     println!("catalog file: {before} -> {after} bytes; {report}");
     assert!(after > before, "the catalog should have grown");
+    // A 512-byte-node catalog holds 2,048 nodes in the header map alone: past
+    // 1 MiB the tree has a map node.
+    assert!(
+        after > 1 << 20,
+        "the catalog should pass 2,048 nodes ({after})"
+    );
     let fsck = wsl(&format!(
         "cp '{wsl_path}' /tmp/atlas-c3a-out.img && fsck.hfs -fn /tmp/atlas-c3a-out.img; echo exit=$?"
     ));
