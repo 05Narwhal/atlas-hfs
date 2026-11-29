@@ -1686,6 +1686,7 @@ impl FileSystemWrite for HfsWrite {
                     rename: change(),
                     remove: change(),
                     overwrite: no("folders have no data to overwrite"),
+                    ..WriteSupport::all()
                 }
             }
             _ => {
@@ -1702,6 +1703,7 @@ impl FileSystemWrite for HfsWrite {
                     rename: change(),
                     remove: change(),
                     overwrite: change(),
+                    ..WriteSupport::all()
                 }
             }
         }
