@@ -2071,6 +2071,10 @@ fn every_operation_cut_in_every_mode_leaves_a_flagged_volume_or_the_old_or_the_n
                     .problems
                     .iter()
                     .any(|p| p.contains("not cleanly unmounted"));
+                // Every cut, flagged or not, opens for reading: the reader reports an error for a
+                // half-inserted record, it never panics or refuses the whole volume.
+                crate::mount(Arc::new(MemSource::new(image.to_vec())))
+                    .map_err(|e| format!("a cut volume does not mount: {e}"))?;
                 if !flagged {
                     if !report.is_clean() {
                         return Err(format!(
