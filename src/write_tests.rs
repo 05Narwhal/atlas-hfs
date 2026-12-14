@@ -1974,6 +1974,30 @@ fn cut_base() -> Vec<u8> {
     target.snapshot()
 }
 
+/// With `ATLAS_HFS_FINAL_DUMP=<folder>`: the finished volume of an operation as `final-<op>.img`
+/// and what our reader shows in it as the folder `final-<op>.tree`, for an outside reader
+/// (7-Zip) to extract and compare.
+fn dump_final(label: &str, image: &[u8]) {
+    let Ok(dir) = std::env::var("ATLAS_HFS_FINAL_DUMP") else {
+        return;
+    };
+    let root = std::path::Path::new(&dir);
+    std::fs::create_dir_all(root).expect("dump folder");
+    std::fs::write(root.join(format!("final-{label}.img")), image).expect("dump");
+    let fs = crate::mount(Arc::new(MemSource::new(image.to_vec()))).expect("mounts");
+    let mut todo = vec![(root.join(format!("final-{label}.tree")), ROOT)];
+    while let Some((path, folder)) = todo.pop() {
+        std::fs::create_dir_all(&path).expect("tree folder");
+        for (name, (node, kind, _)) in list(&fs, folder) {
+            if kind == NodeKind::Directory {
+                todo.push((path.join(&name), node));
+            } else {
+                std::fs::write(path.join(&name), read_all(&fs, node)).expect("tree file");
+            }
+        }
+    }
+}
+
 type CutOp = fn(&HfsWrite) -> bool;
 
 fn make(fs: &HfsWrite, parent: NodeId, name: &str, data: &[u8]) -> bool {
@@ -2041,6 +2065,7 @@ fn every_operation_cut_in_every_mode_leaves_a_flagged_volume_or_the_old_or_the_n
             let (target, fs) = mount(before.clone());
             assert!(op(&fs), "{label}: the uncut run succeeds");
             fs.close().expect("close");
+            dump_final(label, &target.snapshot());
             tree_of(&target.snapshot()).expect("the finished volume lists")
         };
         assert_ne!(old, new, "{label}: the operation changes the tree");
