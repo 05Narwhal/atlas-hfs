@@ -24,6 +24,8 @@ atlas-hfsplus = { version = "26.1.0-a", path = "../atlas-hfsplus" }
 [dev-dependencies]
 # The B-tree node fixtures the tests build on.
 atlas-hfsplus = { version = "26.1.0-a", path = "../atlas-hfsplus", features = ["test-util"] }
+# The crash-cut device and its runner (Y4 Z, the release bar).
+atlas-fs-core = { version = "26.1.0-a", path = "../atlas-fs-core", features = ["testkit"] }
 
 [lints.rust]
 unsafe_code = "forbid"

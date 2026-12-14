@@ -1911,3 +1911,198 @@ fn a_commit_that_fails_part_way_refuses_everything_after_and_stays_dirty() {
         "a reopen asks for First Aid"
     );
 }
+
+// ---------------------------------------------------------------------
+// Crash cuts (Y4 Z, the release bar): every operation kind, cut at every
+// count of writes (`cut_points`) in each of the three modes.
+// ---------------------------------------------------------------------
+
+use atlas_fs_core::testkit::{CutMode, run_crash_cuts};
+
+/// Every path of the volume with its kind and size, read with a fresh reader; what goes wrong is
+/// the `Err`, never a panic.
+fn tree_of(image: &[u8]) -> Result<BTreeMap<String, (NodeKind, Option<u64>)>, String> {
+    let fs = crate::mount(Arc::new(MemSource::new(image.to_vec())))
+        .map_err(|e| format!("a cut volume does not mount: {e}"))?;
+    let mut out = BTreeMap::new();
+    let mut todo = vec![(String::new(), ROOT)];
+    while let Some((path, dir)) = todo.pop() {
+        let mut stream = fs
+            .read_dir(dir)
+            .map_err(|e| format!("listing {path:?}: {e}"))?;
+        let mut batch = DirBatch::new();
+        loop {
+            batch.clear();
+            let progress = stream
+                .next_batch(&mut batch, 64)
+                .map_err(|e| format!("listing {path:?}: {e}"))?;
+            for e in batch.iter() {
+                let here = format!("{path}/{}", e.name);
+                if e.kind == NodeKind::Directory {
+                    todo.push((here.clone(), e.node));
+                }
+                out.insert(here, (e.kind, e.size));
+            }
+            if progress == DirProgress::Done {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The image each operation starts from: `Docs` holding `ReadMe`, a second folder, a file to
+/// overwrite and one to remove. The volume is the builder's, or (`ATLAS_HFS_BASE=<image>`) one
+/// `mkfs.hfs -h` made, so that `fsck.hfs` can judge the cuts too.
+fn cut_base() -> Vec<u8> {
+    let image = match std::env::var_os("ATLAS_HFS_BASE") {
+        Some(path) => std::fs::read(path).expect("the base image reads"),
+        None => base(512, 400, 4096),
+    };
+    let (target, fs) = mount(image);
+    let docs = match list(&fs, ROOT).get("Docs") {
+        Some((n, _, _)) => *n,
+        None => dir(&fs, ROOT, "Docs"),
+    };
+    if !list(&fs, docs).contains_key("ReadMe") {
+        file(&fs, docs, "ReadMe", &bytes_of(1000, 2));
+    }
+    dir(&fs, ROOT, "Dest");
+    file(&fs, docs, "Old", &bytes_of(5000, 3));
+    file(&fs, docs, "Gone", &bytes_of(1500, 4));
+    fs.close().expect("close");
+    target.snapshot()
+}
+
+type CutOp = fn(&HfsWrite) -> bool;
+
+fn make(fs: &HfsWrite, parent: NodeId, name: &str, data: &[u8]) -> bool {
+    fs.create_file(
+        parent,
+        name,
+        &mut &data[..],
+        data.len() as u64,
+        &NewTimes::default(),
+        &mut |_| ControlFlow::Continue(()),
+    )
+    .is_ok()
+}
+fn find(fs: &HfsWrite, parent: NodeId, name: &str) -> NodeId {
+    list(fs, parent).get(name).map(|(n, _, _)| *n).expect(name)
+}
+
+fn op_create_file(fs: &HfsWrite) -> bool {
+    make(fs, find(fs, ROOT, "Docs"), "Created", &bytes_of(9000, 7))
+}
+fn op_create_folder(fs: &HfsWrite) -> bool {
+    match fs.create_dir(ROOT, "Brand new folder", &NewTimes::default()) {
+        Ok(sub) => make(fs, sub, "Inside", &bytes_of(700, 8)),
+        Err(_) => false,
+    }
+}
+fn op_overwrite(fs: &HfsWrite) -> bool {
+    let old = find(fs, find(fs, ROOT, "Docs"), "Old");
+    let data = bytes_of(12_000, 9);
+    fs.overwrite(
+        old,
+        &mut &data[..],
+        data.len() as u64,
+        &NewTimes::default(),
+        &mut |_| ControlFlow::Continue(()),
+    )
+    .is_ok()
+}
+fn op_rename_move(fs: &HfsWrite) -> bool {
+    let readme = find(fs, find(fs, ROOT, "Docs"), "ReadMe");
+    fs.rename(readme, find(fs, ROOT, "Dest"), "Moved").is_ok()
+}
+fn op_remove(fs: &HfsWrite) -> bool {
+    fs.remove(find(fs, find(fs, ROOT, "Docs"), "Gone")).is_ok()
+}
+
+/// The volume left by a cut is the old tree or the new one, mounts, and `check` finds nothing but
+/// the dirty bit (the "not cleanly unmounted" flag is the documented sign of a cut: the writer
+/// refuses such a volume until `fsck.hfs` has run). With `ATLAS_HFS_CUT_DUMP=<folder>` a few of
+/// the cuts are kept for `fsck.hfs`.
+#[test]
+fn every_operation_cut_in_every_mode_leaves_a_flagged_volume_or_the_old_or_the_new_tree() {
+    let before = cut_base();
+    let ops: [(&str, CutOp); 5] = [
+        ("create-file", op_create_file),
+        ("create-folder", op_create_folder),
+        ("overwrite", op_overwrite),
+        ("rename-move", op_rename_move),
+        ("remove", op_remove),
+    ];
+    let mut cuts = 0usize;
+    for (label, op) in ops {
+        let old = tree_of(&before).expect("the base lists");
+        let new = {
+            let (target, fs) = mount(before.clone());
+            assert!(op(&fs), "{label}: the uncut run succeeds");
+            fs.close().expect("close");
+            tree_of(&target.snapshot()).expect("the finished volume lists")
+        };
+        assert_ne!(old, new, "{label}: the operation changes the tree");
+        for mode in [CutMode::Fail, CutMode::DropSilently, CutMode::TearSector] {
+            let mut judge = |after: u64, image: &[u8]| -> Result<(), String> {
+                // Classic HFS has no journal. A cut leaves a volume that says so (the writer clears
+                // the "unmounted cleanly" bit before it writes anything else, and the app refuses
+                // such a volume until `fsck.hfs` has run) with leaked blocks, stale counters or a
+                // half-inserted catalog record, all of which `fsck.hfs -y` puts right (the shell
+                // script of Y4 Z checks that on the kept images). What no cut may leave: a block
+                // two forks share, a used block the bitmap calls free, an id used twice. A volume
+                // that is not flagged must be whole: no problem and the old or the new tree.
+                const NEVER: [&str; 4] = [
+                    "is used by",
+                    "is in use but the bitmap marks it free",
+                    "is used by two items",
+                    "has two threads",
+                ];
+                let report = check(Arc::new(MemSource::new(image.to_vec())));
+                if let Some(p) = report
+                    .problems
+                    .iter()
+                    .find(|p| NEVER.iter().any(|n| p.contains(n)))
+                {
+                    return Err(format!("check: {p}"));
+                }
+                let flagged = report
+                    .problems
+                    .iter()
+                    .any(|p| p.contains("not cleanly unmounted"));
+                if !flagged {
+                    if !report.is_clean() {
+                        return Err(format!(
+                            "a volume that is not flagged has problems: {report}"
+                        ));
+                    }
+                    let tree = tree_of(image)?;
+                    if tree != old && tree != new {
+                        return Err("the tree is neither the old nor the new one".into());
+                    }
+                }
+                if let Ok(dir) = std::env::var("ATLAS_HFS_CUT_DUMP") {
+                    std::fs::create_dir_all(&dir).expect("dump folder");
+                    std::fs::write(format!("{dir}/{label}-{mode:?}-{after}.img"), image)
+                        .expect("dump");
+                }
+                Ok(())
+            };
+            let result = run_crash_cuts(
+                mode,
+                &mut || before.clone(),
+                &mut |target| {
+                    let fs = mount_writable(target, opts())?;
+                    let _ = op(&fs);
+                    fs.close()
+                },
+                &mut judge,
+            )
+            .unwrap_or_else(|e| panic!("{label} {mode:?}: the uncut run failed: {e}"));
+            assert!(result.is_clean(), "{label} {mode:?}: {result}");
+            cuts += result.points.len();
+        }
+    }
+    assert!(cuts > 30, "{cuts} cuts ran");
+}
