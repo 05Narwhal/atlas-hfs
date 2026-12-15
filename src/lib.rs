@@ -1122,3 +1122,6 @@ mod tests {
         assert_ne!(names[0].name, other[0].name);
     }
 }
+
+mod capabilities;
+pub use capabilities::CAPABILITIES;

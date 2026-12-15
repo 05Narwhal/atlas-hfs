@@ -105,3 +105,37 @@ MPL-2.0 (see [LICENSE](LICENSE)). Releases before 26.1.1-a were published under 
 | [`atlas-bitlocker`](https://github.com/05Narwhal/atlas-bitlocker) | Read BitLocker encrypted volumes: FVE metadata, password and recovery-password unlock, AES-XTS and AES-CBC sector decryption |
 
 Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentation](https://disk-atlas.julianloy.com/docs)
+## Capabilities
+
+<!-- capabilities:hfs -->
+**HFS (classic)** (filesystem)
+
+| Feature | Read | Write |
+|---|---|---|
+| Browse | generated images (`release:HFS`) | - |
+| Read data | generated images (`release:HFS`) | - |
+| Resource forks | generated images (`release:HFS`) | generated images (`release:HFS`) |
+| Times, mode, owner | generated images (`release:HFS`): Finder type and creator codes, flags, dates | - |
+| Journal | n/a | n/a |
+| ACLs | n/a | n/a |
+| Extended attributes | n/a | n/a |
+| Hard links | n/a | n/a |
+| Symbolic links | n/a | n/a |
+| Compression | n/a | n/a |
+| Encryption | n/a | n/a |
+| Create | - | generated images (`release:HFS`) |
+| Rename and move | - | generated images (`release:HFS`) |
+| Remove | - | generated images (`release:HFS`) |
+| Overwrite | - | generated images (`release:HFS`) |
+| Check | - | generated images (`release:HFS`): fsck.hfs -fn on the harness images |
+| Crash safety | - | partial (`release:HFS`): 168 crash cuts: 153 repair with fsck.hfs -fy, 15 do not; Julian accepted it (e1214144610ea3) |
+| Verify after write | - | not supported: built in Y5 A2 |
+| Repair inside a write | - | not supported: contract in Y5 A1, engine work later |
+
+Limits and unsupported features:
+
+- Names are stored in the volume's Mac text encoding (Roman by default); a name is at most 31 bytes and holds no colon.
+- A volume inside an HFS wrapper is HFS+ and is handled by atlas-hfsplus; wrapped volumes are not written.
+
+Names: up to 31 bytes, Mac Roman (or the encoding the volume is mounted with); refused: colon.
+<!-- /capabilities:hfs -->
