@@ -46,6 +46,7 @@ fn writes_on_a_volume_linux_made() {
     let target = Arc::new(MemTarget::new(std::fs::read(input).unwrap()));
     let options = WriteOptions {
         utc_offset_secs: 0,
+        repair: None,
         ..opts()
     };
     let fs = mount_writable(target.clone(), options).expect("mount_writable");

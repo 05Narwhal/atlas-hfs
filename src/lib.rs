@@ -115,6 +115,8 @@ mod scan;
 pub mod test_volume;
 pub mod write;
 #[cfg(test)]
+mod write_repair_tests;
+#[cfg(test)]
 mod write_tests;
 
 /// A mounted classic HFS volume.

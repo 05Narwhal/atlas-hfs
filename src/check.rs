@@ -20,6 +20,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use atlas_hfsplus::alloc::Run;
+
 use atlas_fs_core::error::Result;
 use atlas_fs_core::io::block::BlockSource;
 use atlas_hfsplus::btree::BTree;
@@ -48,6 +50,78 @@ pub struct CheckReport {
     pub folders: u64,
     /// Allocation blocks the forks and the special files hold.
     pub used_blocks: u32,
+    /// What the space check found, when the check got that far.
+    space: Option<(u64, SpaceFaults)>,
+    /// A B-tree or a special file cannot be read, or two owners share a block.
+    broken: bool,
+}
+
+/// Where the volume bitmap and the free count disagree with what the volume holds. A
+/// classic HFS volume has at most 65,535 blocks, which bounds the lists.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SpaceFaults {
+    /// Marked used in the bitmap, held by no fork and no structure.
+    pub lost: Vec<Run>,
+    /// Held by a fork or a structure, marked free.
+    pub missing: Vec<Run>,
+    /// `(header, bitmap)` free counts, when they differ.
+    pub free_count: Option<(u32, u32)>,
+}
+
+impl SpaceFaults {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.lost.is_empty() && self.missing.is_empty() && self.free_count.is_none()
+    }
+}
+
+/// What a writer learns about a volume before it repairs anything on it.
+#[derive(Debug)]
+pub(crate) struct Survey {
+    pub faults: SpaceFaults,
+    /// The first problem that is not about space, or why the space could not
+    /// be checked: nothing is freed on such a volume.
+    pub damage: Option<String>,
+    /// A B-tree or a special file cannot be read, or two owners share a block:
+    /// the volume is not to be written.
+    pub broken: bool,
+}
+
+/// [`check`], sorted into what a repair may fix and what it may not.
+pub(crate) fn survey(source: Arc<dyn BlockSource>) -> Survey {
+    let mut report = check(source);
+    let broken = report.broken;
+    match report.space.take() {
+        Some((0, faults)) => Survey {
+            faults,
+            damage: None,
+            broken,
+        },
+        other => Survey {
+            faults: other.map(|(_, faults)| faults).unwrap_or_default(),
+            damage: Some(
+                report
+                    .problems
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| "the check could not finish".to_owned()),
+            ),
+            broken,
+        },
+    }
+}
+
+/// Adds `block` to the stretches in `runs`; blocks come in ascending order.
+fn extend(runs: &mut Vec<Run>, block: u32) {
+    if let Some(last) = runs.last_mut()
+        && last.start.saturating_add(last.count) == block
+    {
+        last.count = last.count.saturating_add(1);
+    } else {
+        runs.push(Run {
+            start: block,
+            count: 1,
+        });
+    }
 }
 
 impl CheckReport {
@@ -254,6 +328,7 @@ fn guard<T>(report: &mut CheckReport, what: &str, result: Result<T>) -> Option<T
         Ok(value) => Some(value),
         Err(e) => {
             report.add(format!("{what}: {e}"));
+            report.broken = true;
             None
         }
     }
@@ -359,6 +434,7 @@ impl Forks {
                 if *slot {
                     let first = self.owner.get(&block).map_or("?", String::as_str);
                     report.add(format!("block {block} is used by {who} and by {first}"));
+                    report.broken = true;
                 } else {
                     *slot = true;
                     self.used = self.used.saturating_add(1);
@@ -752,6 +828,10 @@ fn check_space(
         }
     }
 
+    let others = u64::try_from(report.problems.len())
+        .unwrap_or(u64::MAX)
+        .saturating_add(report.omitted);
+    let mut faults = SpaceFaults::default();
     let mut free: u32 = 0;
     let mut wrong: u32 = 0;
     for block in 0..u32::from(total) {
@@ -765,6 +845,11 @@ fn check_space(
         let wanted = forks.claimed.get(index).copied() == Some(true)
             || structural.get(index).copied() == Some(true);
         if used_in_bitmap != wanted {
+            if wanted {
+                extend(&mut faults.missing, block);
+            } else {
+                extend(&mut faults.lost, block);
+            }
             wrong = wrong.saturating_add(1);
             if wrong <= 10 {
                 report.add(if wanted {
@@ -786,6 +871,8 @@ fn check_space(
             "drFreeBks is {} but the bitmap has {free} free blocks",
             mdb.free_blocks
         ));
+        faults.free_count = Some((u32::from(mdb.free_blocks), free));
     }
+    report.space = Some((others, faults));
     Ok(())
 }

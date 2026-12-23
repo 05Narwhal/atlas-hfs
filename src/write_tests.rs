@@ -36,6 +36,7 @@ const OFFSET: i32 = 3600;
 fn opts() -> WriteOptions {
     WriteOptions {
         utc_offset_secs: OFFSET,
+        repair: None,
         now: Arc::new(|| Timestamp::from_unix(NOW_UNIX, 0)),
     }
 }

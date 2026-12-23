@@ -41,6 +41,8 @@ use atlas_hfs::write::WriteOptions;
 use atlas_hfs::{check, mount, mount_writable};
 use libfuzzer_sys::fuzz_target;
 
+use atlas_fs_core::repair::{RepairJournal, Saved};
+
 const BS: u32 = 512;
 const SPARE: u32 = 1500;
 const MAX_OPS: usize = 120;
@@ -112,7 +114,19 @@ fn opts() -> WriteOptions {
     WriteOptions {
         utc_offset_secs: 0,
         now: Arc::new(|| Timestamp::from_unix(1_700_000_000, 0)),
+        repair: None,
     }
+}
+
+/// Takes every repair.
+#[derive(Debug)]
+struct Keep;
+
+impl RepairJournal for Keep {
+    fn save(&self, _: &str, _: &[Saved]) -> Result<(), Error> {
+        Ok(())
+    }
+    fn note(&self, _: &str, _: &str) {}
 }
 
 fn list_names(fs: &dyn FileSystem, dir: NodeId) -> Vec<(String, NodeId)> {
@@ -219,8 +233,24 @@ fuzz_target!(|input: &[u8]| {
             }
         }
     }
+    // The same volume with a fault of the space map, and a journal for the repair.
+    let repairing = flags & 0x80 != 0;
+    let mut options = opts();
+    if repairing {
+        let start = image
+            .get(1038..1040)
+            .map_or(0, |b| usize::from(u16::from_be_bytes([b[0], b[1]])) * 512);
+        for _ in 0..2 {
+            let at = start + usize::from(cur.u8());
+            let mask = cur.u8();
+            if let Some(b) = image.get_mut(at) {
+                *b ^= mask;
+            }
+        }
+        options = options.with_repair(Arc::new(Keep));
+    }
     let target = Arc::new(MemTarget::new(image));
-    let Ok(fs) = mount_writable(target.clone(), opts()) else {
+    let Ok(fs) = mount_writable(target.clone(), options) else {
         return;
     };
 
@@ -235,6 +265,16 @@ fuzz_target!(|input: &[u8]| {
         "ReadMe".to_owned(),
         Some(fork_bytes(17, false, 1000)),
     );
+    // The repair runs inside the first write: one that always happens.
+    if repairing {
+        match fs.create_dir(ROOT, "repaired", &NewTimes::default()) {
+            Ok(id) => model.add(id, ROOT, "repaired".to_owned(), None),
+            Err(e) => {
+                assert!(damaged, "the first write after a repair failed: {e}");
+                return;
+            }
+        }
+    }
 
     for _ in 0..MAX_OPS {
         if cur.done() {

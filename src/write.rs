@@ -37,6 +37,9 @@
 //! block and its alternate copy. The alternate copy is also written whenever
 //! the extents of the catalog or extents file change (tree growth).
 
+#[path = "write_repair.rs"]
+mod write_repair;
+
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::io::Read;
@@ -50,6 +53,7 @@ use atlas_fs_core::fs::{
     VolumeInfo, WriteSupport,
 };
 use atlas_fs_core::io::block::{BlockSource, BlockTarget, Slice, WritableSlice};
+use atlas_fs_core::repair::RepairJournal;
 use atlas_hfsplus::alloc::{Allocator, Checkpoint, Run};
 use atlas_hfsplus::btree_write::{TreeCheckpoint, TreeWriter, write_dirty_nodes};
 use atlas_hfsplus::extents::{ExtentDescriptor, ForkMap, ForkSource, ForkType, Geometry};
@@ -104,6 +108,9 @@ pub struct WriteOptions {
     pub utc_offset_secs: i32,
     /// The clock. Tests inject a fixed one.
     pub now: Arc<dyn Fn() -> Timestamp + Send + Sync>,
+    /// Keeps the old bytes of a repair, and allows one: with a journal the mount checks the
+    /// whole volume, and the first write puts the space map right (see [`atlas_fs_core::repair`]).
+    pub repair: Option<Arc<dyn RepairJournal>>,
 }
 
 impl WriteOptions {
@@ -112,7 +119,14 @@ impl WriteOptions {
         Self {
             utc_offset_secs,
             now: Arc::new(|| Timestamp::from_system_time(std::time::SystemTime::now())),
+            repair: None,
         }
+    }
+
+    /// The same options with a journal for repairs, which allows them.
+    pub fn with_repair(mut self, journal: Arc<dyn RepairJournal>) -> Self {
+        self.repair = Some(journal);
+        self
     }
 }
 
@@ -306,6 +320,8 @@ struct Volume {
     /// later operation is refused and `close` leaves the volume marked dirty
     /// (bit 8 clear), so First Aid runs on it.
     failed: bool,
+    /// What the mount found to put right, until the first write has seen to it.
+    repair: Option<write_repair::Repair>,
 }
 
 // ---------------------------------------------------------------------
@@ -691,6 +707,9 @@ impl Volume {
     ) -> Result<T> {
         if self.failed {
             return Err(refuse(FAILED_REASON));
+        }
+        if self.repair.is_some() {
+            self.run_repair(reader, source)?;
         }
         let snap = self.snapshot();
         let result = f(self).and_then(|value| {
@@ -1566,6 +1585,10 @@ pub fn mount_writable_with(
         geometry,
         area,
     };
+    let repair = match &opts.repair {
+        Some(journal) => write_repair::plan(&source, Arc::clone(journal), reader.info().name)?,
+        None => None,
+    };
     let volume = Volume {
         target,
         meta,
@@ -1577,6 +1600,7 @@ pub fn mount_writable_with(
         alt_offset,
         dirty: false,
         failed: false,
+        repair,
     };
     Ok(HfsWrite {
         volume: Mutex::new(volume),

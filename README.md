@@ -51,6 +51,7 @@ Builds on `atlas-hfsplus` for the B-tree reader and fork mapping.
 - **On-disk bytes are hostile.** Every length, offset and count read from a disk is validated before use. Damage is returned as an error, never a panic, an unchecked index or an unbounded loop.
 - **Lints enforce it.** Clippy's `indexing_slicing`, `arithmetic_side_effects`, `unwrap_used`, `expect_used` and `panic` lints are on for the library code.
 - **Writing is explicit.** `mount` never writes; only `write::mount_writable` does, after its checks: a locked volume or one that was not unmounted cleanly is refused. Classic HFS has no journal, so a write cut short can need `fsck.hfs` (see Capabilities).
+- **Repair inside a write.** With a repair journal (`WriteOptions::with_repair`) the mount checks the whole volume and the first change puts the space map right, as `fsck.hfs -fp` does without asking: blocks nothing holds are freed, blocks of files marked free are marked used, and the free count is corrected, after the journal has kept the sectors as they were. Nothing is freed when the check finds anything else wrong, a volume whose used blocks are marked free and cannot be repaired is refused, and without a journal nothing changes and nothing extra is read.
 - **Fuzzed.** `cargo-fuzz` targets in `fuzz/` run the parsers and the writer on arbitrary bytes.
 
 ## Feature flags
@@ -130,7 +131,7 @@ Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentatio
 | Check | - | generated images (`release:HFS`): fsck.hfs -fn on the harness images and on mkfs.hfs volumes the Linux driver filled, which that driver then reads identically and writes (tools/y5/hfs-native.sh) |
 | Crash safety | - | partial (`release:HFS`): 168 crash cuts: 153 repair with fsck.hfs -fy, 15 do not; Julian accepted it (e1214144610ea3) |
 | Verify after write | - | implemented (`test:a_copy_that_reads_back_wrong_stops_and_names_the_file`): every file copied in is read back after the commit and compared with the source (Y5 A2, in the app's writer); a difference stops the job and names the file; on by default except NTFS on Windows |
-| Repair inside a write | - | not supported: contract in Y5 A1, engine work later |
+| Repair inside a write | - | generated images (`test:lost_blocks_and_blocks_marked_free_are_put_right_by_the_first_write`): blocks nothing holds are freed, blocks of files marked free are marked used and the free count corrected, as fsck.hfs -fp does, with a repair journal that keeps the old bytes first; nothing is freed when anything else is wrong, and a volume whose used blocks are marked free and cannot be repaired is then refused; judged by fsck.hfs on a volume mkfs.hfs made and the Linux driver filled |
 
 Limits and unsupported features:
 
