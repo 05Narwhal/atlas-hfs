@@ -25,6 +25,9 @@ use crate::mdb::Mdb;
 use crate::test_volume::VolumeBuilder;
 use crate::write::{HfsWrite, WriteOptions, mount_writable};
 
+#[path = "native_tests.rs"]
+mod native_tests;
+
 const ROOT: NodeId = NodeId(2);
 /// The fixed clock of the tests.
 const NOW_UNIX: i64 = 1_700_000_000;

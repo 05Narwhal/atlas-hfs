@@ -31,7 +31,7 @@ const HFS_WRITE: &[Cell] = &[
         Cell::new(F::Remove, L::GeneratedImages).proof("release:HFS"),
         Cell::new(F::Overwrite, L::GeneratedImages).proof("release:HFS"),
         Cell::new(F::ResourceForks, L::GeneratedImages).proof("release:HFS"),
-        Cell::new(F::Check, L::GeneratedImages).proof("release:HFS").note("fsck.hfs -fn on the harness images"),
+        Cell::new(F::Check, L::GeneratedImages).proof("release:HFS").note("fsck.hfs -fn on the harness images and on mkfs.hfs volumes the Linux driver filled, which that driver then reads identically and writes (tools/y5/hfs-native.sh)"),
         Cell::new(F::CrashSafety, L::Partial).proof("release:HFS").note("168 crash cuts: 153 repair with fsck.hfs -fy, 15 do not; Julian accepted it (e1214144610ea3)"),
         Cell::new(F::VerifyAfterWrite, L::Implemented).proof("test:a_copy_that_reads_back_wrong_stops_and_names_the_file").note("every file copied in is read back after the commit and compared with the source (Y5 A2, in the app's writer); a difference stops the job and names the file; on by default except NTFS on Windows"),
         Cell::new(F::RepairInWrite, L::NotSupported).note("contract in Y5 A1, engine work later"),

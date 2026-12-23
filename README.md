@@ -2,7 +2,7 @@
 
 [![crates.io](https://img.shields.io/crates/v/atlas-hfs.svg)](https://crates.io/crates/atlas-hfs) [![docs](https://img.shields.io/badge/docs-disk--atlas.julianloy.com-blue)](https://disk-atlas.julianloy.com/docs) [![CI](https://github.com/05Narwhal/atlas-hfs/actions/workflows/ci.yml/badge.svg)](https://github.com/05Narwhal/atlas-hfs/actions/workflows/ci.yml) ![License](https://img.shields.io/crates/l/atlas-hfs.svg)
 
-**A read-only reader for classic HFS, the Mac OS Standard volume format.**
+**A reader and writer for classic HFS, the Mac OS Standard volume format.**
 
 Classic HFS is the format of System 7, Mac OS 8 and 9 floppies, hard disks and old disk images. `atlas-hfs` mounts such a volume from any `BlockSource` and implements `atlas_fs_core::fs::FileSystem`, with both forks of every file.
 
@@ -50,8 +50,8 @@ Builds on `atlas-hfsplus` for the B-tree reader and fork mapping.
 - **No `unsafe`.** The crate is `#![forbid(unsafe_code)]`.
 - **On-disk bytes are hostile.** Every length, offset and count read from a disk is validated before use. Damage is returned as an error, never a panic, an unchecked index or an unbounded loop.
 - **Lints enforce it.** Clippy's `indexing_slicing`, `arithmetic_side_effects`, `unwrap_used`, `expect_used` and `panic` lints are on for the library code.
-- **Read-only.** Nothing in this crate writes to a disk or image.
-- **Fuzzed.** A `cargo-fuzz` target in `fuzz/` runs the parser on arbitrary bytes.
+- **Writing is explicit.** `mount` never writes; only `write::mount_writable` does, after its checks: a locked volume or one that was not unmounted cleanly is refused. Classic HFS has no journal, so a write cut short can need `fsck.hfs` (see Capabilities).
+- **Fuzzed.** `cargo-fuzz` targets in `fuzz/` run the parsers and the writer on arbitrary bytes.
 
 ## Feature flags
 
@@ -79,7 +79,7 @@ MPL-2.0 (see [LICENSE](LICENSE)). Releases before 26.1.1-a were published under 
 <!-- atlas-family -->
 ## The atlas family
 
-`atlas-hfs` is one of the `atlas-*` crates: read-only, safe-Rust readers for disk formats, built for [Disk Atlas](https://github.com/05Narwhal/DiskAtlas), a fast cross-platform file explorer that reads disks the host OS cannot. They share the traits in [`atlas-fs-core`](https://github.com/05Narwhal/atlas-fs-core).
+`atlas-hfs` is one of the `atlas-*` crates: safe-Rust readers, and for many formats writers, for disks and disk images, built for [Disk Atlas](https://github.com/05Narwhal/DiskAtlas), a fast cross-platform file explorer that reads disks the host OS cannot. They share the traits in [`atlas-fs-core`](https://github.com/05Narwhal/atlas-fs-core).
 
 | Crate | What it reads |
 |---|---|
@@ -127,7 +127,7 @@ Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentatio
 | Rename and move | - | generated images (`release:HFS`) |
 | Remove | - | generated images (`release:HFS`) |
 | Overwrite | - | generated images (`release:HFS`) |
-| Check | - | generated images (`release:HFS`): fsck.hfs -fn on the harness images |
+| Check | - | generated images (`release:HFS`): fsck.hfs -fn on the harness images and on mkfs.hfs volumes the Linux driver filled, which that driver then reads identically and writes (tools/y5/hfs-native.sh) |
 | Crash safety | - | partial (`release:HFS`): 168 crash cuts: 153 repair with fsck.hfs -fy, 15 do not; Julian accepted it (e1214144610ea3) |
 | Verify after write | - | implemented (`test:a_copy_that_reads_back_wrong_stops_and_names_the_file`): every file copied in is read back after the commit and compared with the source (Y5 A2, in the app's writer); a difference stops the job and names the file; on by default except NTFS on Windows |
 | Repair inside a write | - | not supported: contract in Y5 A1, engine work later |
