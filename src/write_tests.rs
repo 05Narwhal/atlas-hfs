@@ -14,6 +14,7 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use atlas_fs_core::error::Error;
+use atlas_fs_core::fs::WriteVerdict;
 use atlas_fs_core::fs::{
     DirBatch, DirProgress, FileSystem, FileSystemWrite, NewTimes, NodeId, NodeKind, Stream,
     Timestamp,
@@ -77,7 +78,13 @@ fn mdb_of(image: &[u8]) -> Mdb {
 
 fn mount(image: Vec<u8>) -> (Arc<MemTarget>, HfsWrite) {
     let target = Arc::new(MemTarget::new(image));
+    if let Ok(reader) = crate::mount(target.clone()) {
+        // What the write mount accepts, health() said it would.
+        assert_eq!(reader.health().write, WriteVerdict::Allowed);
+    }
     let fs = mount_writable(target.clone(), opts()).expect("mount_writable");
+    assert_eq!(fs.health().write, WriteVerdict::Allowed);
+    assert!(fs.capabilities().is_some());
     (target, fs)
 }
 
@@ -86,7 +93,21 @@ fn refusal(image: Vec<u8>) -> String {
     let result = mount_writable(target.clone(), opts());
     assert_eq!(target.snapshot(), image, "a refused mount wrote something");
     match result {
-        Err(Error::ReadOnly { reason }) => reason.into_owned(),
+        Err(Error::ReadOnly { reason }) => {
+            // health() says so too, except for what only reading the bitmap and the trees
+            // for editing finds.
+            let deep = ["allocation", "bitmap", "B-tree", "tree"]
+                .iter()
+                .any(|w| reason.contains(w));
+            if let Ok(reader) = crate::mount(Arc::new(MemSource::new(image))) {
+                let health = reader.health();
+                assert!(
+                    deep || matches!(health.write, WriteVerdict::Refused(_)),
+                    "{reason}: {health:?}"
+                );
+            }
+            reason.into_owned()
+        }
         Err(other) => panic!("expected ReadOnly, got {other:?}"),
         Ok(_) => panic!("the mount was not refused"),
     }

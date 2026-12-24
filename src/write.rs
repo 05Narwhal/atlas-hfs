@@ -46,11 +46,12 @@ use std::io::Read;
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 
+use atlas_fs_core::capability::Capabilities;
 use atlas_fs_core::error::{CorruptKind, Corruption, Error, Location, Result};
 use atlas_fs_core::fs::{
-    AllocationMap, Allowed, DirBatch, DirStream, Extent, FileSystem, FileSystemWrite, Metadata,
-    NewTimes, NodeId, NodeKind, ScanEntry, ScanSummary, Stream, Timestamp, VolumeIdentity,
-    VolumeInfo, WriteSupport,
+    AllocationMap, Allowed, DirBatch, DirStream, Extent, FileSystem, FileSystemWrite, HealthFlag,
+    Metadata, NewTimes, NodeId, NodeKind, ScanEntry, ScanSummary, Stream, Timestamp, VolumeHealth,
+    VolumeIdentity, VolumeInfo, WriteSupport,
 };
 use atlas_fs_core::io::block::{BlockSource, BlockTarget, Slice, WritableSlice};
 use atlas_fs_core::repair::RepairJournal;
@@ -146,6 +147,88 @@ impl std::fmt::Debug for WriteOptions {
 
 /// Why a writer refuses everything after a commit failed part-way.
 const FAILED_REASON: &str = "a write to this volume failed; open it again (run First Aid on a Mac)";
+
+const HARDWARE_LOCKED: &str = "the volume is locked by hardware";
+const SOFTWARE_LOCKED: &str = "the volume is locked by software";
+const NOT_UNMOUNTED: &str = "not cleanly unmounted: run First Aid";
+const WRAPPER: &str = "the volume wraps an HFS Plus volume";
+
+/// What the write mount needs from the master directory block once it has passed every check.
+struct Gate {
+    mdb: Mdb,
+    /// Where the alternate master directory block is.
+    alt_offset: u64,
+    bitmap_offset: u64,
+    bitmap_end: u64,
+}
+
+/// The checks of the master directory block that decide whether the volume may be written.
+/// The write mount stops at the first refusal and [`health_of`] reports it. Reads only.
+fn write_gate(source: &Arc<dyn BlockSource>) -> Result<Gate> {
+    let located = read_mdb(&**source)?;
+    let mdb = located.mdb;
+    if located.copy != MdbCopy::Primary {
+        return Err(refuse(
+            "the master directory block is damaged: run First Aid",
+        ));
+    }
+    if mdb.attributes & ATTR_HARDWARE_LOCK != 0 {
+        return Err(refuse(HARDWARE_LOCKED));
+    }
+    if mdb.attributes & ATTR_SOFTWARE_LOCK != 0 {
+        return Err(refuse(SOFTWARE_LOCKED));
+    }
+    if mdb.attributes & ATTR_CLEAN == 0 {
+        return Err(refuse(NOT_UNMOUNTED));
+    }
+    if mdb.embed_sig == EMBED_HFS_PLUS {
+        return Err(refuse(WRAPPER));
+    }
+
+    let geometry = mdb.geometry();
+    let volume_len = source.len();
+    let area_len = u64::from(geometry.total_blocks).saturating_mul(u64::from(geometry.block_size));
+    let area_end = mdb.alloc_start().saturating_add(area_len);
+    if area_end > volume_len {
+        return Err(refuse(
+            "the device or image is shorter than the volume's block count says",
+        ));
+    }
+    let alt_offset = alternate_offset(volume_len)
+        .filter(|&alt| alt >= area_end)
+        .ok_or_else(|| {
+            refuse("there is no room after the allocation blocks for the alternate master directory block")
+        })?;
+    let bitmap_offset = mdb.bitmap_offset();
+    let bitmap_end = bitmap_offset.saturating_add(mdb.bitmap_len());
+    if bitmap_offset < MDB_OFFSET.saturating_add(SECTOR) || bitmap_end > volume_len {
+        return Err(refuse(
+            "the volume bitmap overlaps the volume's own structures or lies outside it",
+        ));
+    }
+    Ok(Gate {
+        mdb,
+        alt_offset,
+        bitmap_offset,
+        bitmap_end,
+    })
+}
+
+/// What a write mount would say about the volume, from the checks of its master directory
+/// block ([`write_gate`]); a check that cannot be made leaves the verdict unknown. The write
+/// mount also reads the bitmap and opens the B-trees for editing: what only those find
+/// (damage, or a tree this writer cannot edit) is left to it.
+pub(crate) fn health_of(source: &Arc<dyn BlockSource>) -> VolumeHealth {
+    match write_gate(source) {
+        Ok(_) => VolumeHealth::clean(),
+        Err(Error::ReadOnly { reason }) => VolumeHealth::refused(match &*reason {
+            NOT_UNMOUNTED => HealthFlag::Dirty,
+            HARDWARE_LOCKED | SOFTWARE_LOCKED | WRAPPER => HealthFlag::ReadOnlyFeature,
+            _ => HealthFlag::ErrorsRecorded,
+        }),
+        Err(_) => VolumeHealth::unknown(),
+    }
+}
 
 fn refuse(reason: impl Into<Cow<'static, str>>) -> Error {
     Error::ReadOnly {
@@ -1459,49 +1542,17 @@ pub fn mount_writable_with(
 ) -> Result<HfsWrite> {
     let source: Arc<dyn BlockSource> = target.clone();
     let reader = mount_with(Arc::clone(&source), encoding)?;
-    let located = read_mdb(&*source)?;
-    let mdb = located.mdb;
-    if located.copy != MdbCopy::Primary {
-        return Err(refuse(
-            "the master directory block is damaged: run First Aid",
-        ));
-    }
-    if mdb.attributes & ATTR_HARDWARE_LOCK != 0 {
-        return Err(refuse("the volume is locked by hardware"));
-    }
-    if mdb.attributes & ATTR_SOFTWARE_LOCK != 0 {
-        return Err(refuse("the volume is locked by software"));
-    }
-    if mdb.attributes & ATTR_CLEAN == 0 {
-        return Err(refuse("not cleanly unmounted: run First Aid"));
-    }
-    if mdb.embed_sig == EMBED_HFS_PLUS {
-        return Err(refuse("the volume wraps an HFS Plus volume"));
-    }
-
+    let Gate {
+        mdb,
+        alt_offset,
+        bitmap_offset,
+        bitmap_end,
+    } = write_gate(&source)?;
     let geometry = mdb.geometry();
     let bs = u64::from(geometry.block_size);
     let volume_len = target.len();
     let area_start = mdb.alloc_start();
     let area_len = u64::from(geometry.total_blocks).saturating_mul(bs);
-    let area_end = area_start.saturating_add(area_len);
-    if area_end > volume_len {
-        return Err(refuse(
-            "the device or image is shorter than the volume's block count says",
-        ));
-    }
-    let alt_offset = alternate_offset(volume_len)
-        .filter(|&alt| alt >= area_end)
-        .ok_or_else(|| {
-            refuse("there is no room after the allocation blocks for the alternate master directory block")
-        })?;
-    let bitmap_offset = mdb.bitmap_offset();
-    let bitmap_end = bitmap_offset.saturating_add(mdb.bitmap_len());
-    if bitmap_offset < MDB_OFFSET.saturating_add(SECTOR) || bitmap_end > volume_len {
-        return Err(refuse(
-            "the volume bitmap overlaps the volume's own structures or lies outside it",
-        ));
-    }
 
     // The special files' blocks, and the blocks the volume's own areas touch.
     let xt_map = fork_map(
@@ -1646,6 +1697,25 @@ impl FileSystem for HfsWrite {
 
     fn root(&self) -> NodeId {
         self.read().root()
+    }
+
+    fn capabilities(&self) -> Option<&'static Capabilities> {
+        self.read().capabilities()
+    }
+
+    /// The mount passed every check. After a write failed the volume is left marked as not
+    /// cleanly unmounted.
+    fn health(&self) -> VolumeHealth {
+        let failed = match self.volume.try_lock() {
+            Ok(volume) => volume.failed,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().failed,
+            Err(std::sync::TryLockError::WouldBlock) => false,
+        };
+        if failed {
+            VolumeHealth::refused(HealthFlag::Dirty)
+        } else {
+            VolumeHealth::clean()
+        }
     }
 
     fn metadata(&self, node: NodeId) -> Result<Metadata> {

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `FileSystem::capabilities` and `health`: the mount runs the write mount's checks of the master directory block and keeps what they say. No volume UUID and no link count: the format has neither.
+
 ## 26.1.1-a
 
 - Licence: MPL-2.0. The releases up to 26.0.x were published under MIT OR Apache-2.0 and keep that licence; the version moves to 26.1.1-a so the new licence is on crates.io.

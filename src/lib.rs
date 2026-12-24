@@ -79,10 +79,11 @@
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
+use atlas_fs_core::capability::Capabilities;
 use atlas_fs_core::error::{self, Error, Result};
 use atlas_fs_core::fs::{
     AllocationMap, DirStream, Extent, FileSystem, FinderCodes, Metadata, NodeId, NodeKind,
-    ScanEntry, ScanSummary, Stream, VolumeIdentity, VolumeInfo,
+    ScanEntry, ScanSummary, Stream, VolumeHealth, VolumeIdentity, VolumeInfo,
 };
 use atlas_fs_core::io::block::{BlockSource, Slice};
 use atlas_hfsplus::allocation::density;
@@ -133,6 +134,8 @@ pub struct Hfs {
     parents: Arc<ParentMap>,
     info: VolumeInfo,
     identity: VolumeIdentity,
+    /// What a write mount would say about the volume.
+    health: VolumeHealth,
 }
 
 // `FileSystem` requires it; this names the failure here if a field breaks it.
@@ -153,6 +156,7 @@ pub fn mount(source: Arc<dyn BlockSource>) -> Result<Hfs> {
 /// volume name) with `encoding`.
 pub fn mount_with(source: Arc<dyn BlockSource>, encoding: Encoding) -> Result<Hfs> {
     let mdb = read_mdb(&*source)?.mdb;
+    let health = write::health_of(&source);
     let area: Arc<dyn BlockSource> = Arc::new(block_area(Arc::clone(&source), &mdb)?);
     let geometry = mdb.geometry();
 
@@ -203,6 +207,7 @@ pub fn mount_with(source: Arc<dyn BlockSource>, encoding: Encoding) -> Result<Hf
         volume: source,
         area,
         identity: identity_of(&mdb),
+        health,
         mdb,
         extents,
         catalog,
@@ -366,6 +371,14 @@ impl Hfs {
 impl FileSystem for Hfs {
     fn info(&self) -> VolumeInfo {
         self.info.clone()
+    }
+
+    fn capabilities(&self) -> Option<&'static Capabilities> {
+        CAPABILITIES.first()
+    }
+
+    fn health(&self) -> VolumeHealth {
+        self.health.clone()
     }
 
     fn root(&self) -> NodeId {
