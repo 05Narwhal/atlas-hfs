@@ -73,7 +73,7 @@ use crate::fork_write::{
 };
 use crate::mdb::{MDB_OFFSET, Mdb, MdbCopy, SECTOR, alternate_offset, read_mdb};
 use crate::order::compare_catalog_keys;
-use crate::{Hfs, cnid, mount_with};
+use crate::{Hfs, cnid, mount_judged, mount_with};
 
 /// `drAtrb` bit 7: locked by hardware.
 pub const ATTR_HARDWARE_LOCK: u16 = 0x0080;
@@ -775,7 +775,7 @@ impl Volume {
         self.catalog.mark_clean();
         // A fresh view of what is now on disk. A failure leaves the old one
         // (stale, not wrong about structure); the next commit tries again.
-        if let Ok(fresh) = mount_with(Arc::clone(source), self.encoding) {
+        if let Ok(fresh) = mount_judged(Arc::clone(source), self.encoding, false) {
             *guard = fresh;
         }
         Ok(())

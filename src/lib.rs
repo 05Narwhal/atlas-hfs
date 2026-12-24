@@ -155,8 +155,22 @@ pub fn mount(source: Arc<dyn BlockSource>) -> Result<Hfs> {
 /// Mounts the classic HFS volume in `source`, decoding names (and the
 /// volume name) with `encoding`.
 pub fn mount_with(source: Arc<dyn BlockSource>, encoding: Encoding) -> Result<Hfs> {
+    mount_judged(source, encoding, true)
+}
+
+/// [`mount_with`], with what a write mount would say left unknown unless `judge`: the writer
+/// refreshes its reader often and answers `health()` itself.
+pub(crate) fn mount_judged(
+    source: Arc<dyn BlockSource>,
+    encoding: Encoding,
+    judge: bool,
+) -> Result<Hfs> {
     let mdb = read_mdb(&*source)?.mdb;
-    let health = write::health_of(&source);
+    let health = if judge {
+        write::health_of(&source)
+    } else {
+        VolumeHealth::unknown()
+    };
     let area: Arc<dyn BlockSource> = Arc::new(block_area(Arc::clone(&source), &mdb)?);
     let geometry = mdb.geometry();
 
