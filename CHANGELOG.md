@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 26.2.0-a
 
 - `FileSystem::capabilities` and `health`: the mount runs the write mount's checks of the master directory block and keeps what they say. No volume UUID and no link count: the format has neither.
 
