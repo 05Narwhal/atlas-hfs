@@ -8,6 +8,7 @@ Classic HFS is the format of System 7, Mac OS 8 and 9 floppies, hard disks and o
 
 ## Features
 
+- **Writing**: new folders and files, replace a file's content, rename and move, remove; a checker that reads a volume back.
 - **Master directory block** (with its alternate copy), catalog and extents-overflow B-trees.
 - **Data and resource forks.**
 - Names decoded from the volume's **Mac text encoding**: Roman by default, and `mount_with` picks another.

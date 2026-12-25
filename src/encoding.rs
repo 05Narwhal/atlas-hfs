@@ -27,12 +27,19 @@ pub enum Encoding {
     /// Mac OS Roman, the default.
     #[default]
     Roman,
+    /// Mac OS Central European.
     CentralEuropean,
+    /// Mac OS Cyrillic.
     Cyrillic,
+    /// Mac OS Greek.
     Greek,
+    /// Mac OS Turkish.
     Turkish,
+    /// Mac OS Croatian.
     Croatian,
+    /// Mac OS Icelandic.
     Icelandic,
+    /// Mac OS Romanian.
     Romanian,
 }
 

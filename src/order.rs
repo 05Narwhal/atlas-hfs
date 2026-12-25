@@ -21,8 +21,7 @@
 //!
 //! 1. A fresh classic HFS volume was made with `mkfs.hfs`, and its catalog
 //!    leaf node was rewritten to hold two folder records `(2, X)` and
-//!    `(2, Y)`. `fsck.hfs -fn` (hfsprogs 540.1, the outside checker the
-//!    design uses) reports `Keys out of order` when the keys of two adjacent
+//!    `(2, Y)`. `fsck.hfs -fn` (hfsprogs 540.1, an outside checker) reports `Keys out of order` when the keys of two adjacent
 //!    records are not strictly increasing, and nothing about order otherwise.
 //! 2. All 255 one-byte names `X` were sorted with that check as the
 //!    comparison (1,359 runs). Names that compare equal in both directions
@@ -57,7 +56,7 @@
 //!
 //! # Equal weights, different bytes
 //!
-//! [`compare_names`] returns [`Ordering::Equal`] for `"a"` and `"A"`. That is
+//! [`compare_names`] returns `Ordering::Equal` for `"a"` and `"A"`. That is
 //! the file system's own answer: the two are the same key, so inserting the
 //! second is a duplicate. Equal is not a tie to break by byte value; code
 //! that needs a strict order over distinct byte strings must treat `Equal`

@@ -3,26 +3,30 @@
 // This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
 // If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Classic HFS (big-endian), the Mac OS volume format before HFS+.
-//!
-//! The catalog and extents overflow files are B-trees read through the
-//! shared [`atlas_hfsplus::btree`] reader; forks map through
-//! [`atlas_hfsplus::extents::ForkMap`].
+//! A classic HFS reader and writer (Mac OS Standard, the volume format before
+//! HFS+; big-endian on disk).
 //!
 //! [`mount`] reads the master directory block (or its alternate copy), cuts
 //! the *block area* out of the source (allocation block `n` is at byte
-//! `n * block_size`, exactly HFS+'s geometry), and opens the extents and
-//! catalog B-trees in it. [`Hfs`] then answers the [`FileSystem`] calls.
+//! `n * block_size`, exactly HFS+'s geometry) and opens the extents overflow
+//! and catalog B-trees in it. [`Hfs`] then answers the [`FileSystem`] calls,
+//! with both forks of every file.
 //!
-//! Classic HFS cannot descend its catalog to a named key (design decision
-//! 3), so a file with no thread record is found by id only through the
-//! listing of its folder: every listing and lookup records the pair in a
-//! [`ParentMap`] that `metadata` falls back on.
+//! [`mount_writable`] gives a volume that can create, replace, rename and
+//! remove, after checks that refuse a volume that needs repair first.
+//! [`check()`] verifies a volume's structure. The guide below covers each topic.
+//!
+//! The catalog and extents overflow files are B-trees read through the shared
+//! [`atlas_hfsplus::btree`] reader; forks map through
+//! [`atlas_hfsplus::extents::ForkMap`].
+//!
+//! The crate does not search the catalog by name order when reading, so a file
+//! with no thread record is found by id only through the listing of its
+//! folder: every listing and lookup records the pair, and `metadata` falls
+//! back on it.
 //!
 //! Damaged input is an error, never a panic: every length, offset and count
-//! read from the disk is checked before use. [`mount`] gives a read-only
-//! volume; [`mount_writable`] gives one that can create folders and files
-//! ([`write`]), and [`check`] verifies a volume's structure ([`check`](mod@check)).
+//! read from the disk is checked before use.
 //!
 //! ```no_run
 //! use std::path::Path;
@@ -45,7 +49,7 @@
 //! # Ok(())
 //! # }
 //! ```
-
+#![doc = include_str!("../docs/guide.md")]
 #![forbid(unsafe_code)]
 // On-disk bytes are hostile. These lints make the usual ways of trusting
 // them (unchecked indexing, arithmetic and casts, panicking shortcuts) fail

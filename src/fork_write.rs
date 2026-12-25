@@ -9,13 +9,13 @@
 //! take blocks from the allocator, stream the data into them, and describe
 //! the runs the way classic HFS does, with three extents in the file record
 //! and further extents in records of the extents overflow B-tree. The
-//! writable mount (unit C3) builds the catalog records, the commit and the
+//! writable mount builds the catalog records, the commit and the
 //! volume header around it.
 //!
 //! Nothing here reaches the disk but the data blocks: the allocator's bitmap
 //! pieces and the extents tree's nodes stay in memory (`dirty_pieces`,
-//! `dirty_nodes`) until the caller commits them in the order of the design
-//! (data, bitmap, nodes, volume header). A failed or cancelled write leaves
+//! `dirty_nodes`) until the caller commits them in order (data,
+//! bitmap, nodes, volume header). A failed or cancelled write leaves
 //! the allocator and the extents tree exactly as they were; the data blocks
 //! it already wrote are free blocks and hold garbage.
 
@@ -34,7 +34,7 @@ use crate::extents::{
     write_extent_record,
 };
 
-/// Most runs one fork may use (design §3.1). More is "too fragmented".
+/// Most runs one fork may use. More is "too fragmented".
 pub const MAX_RUNS: usize = 512;
 
 /// The growth hook of [`write_new_fork`]: asked for `min_bytes` more room in

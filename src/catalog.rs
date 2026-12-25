@@ -11,8 +11,7 @@
 //! lookup here seeks to `(parent id, "")` instead: the empty name sorts
 //! before every other under any table, so a descent that compares parent ids
 //! and, on equal ids, treats the target as the smallest name, lands on the
-//! first record of that parent. Named lookups then scan the folder
-//! (design `m6-hfs.md`, decisions 3 and 4).
+//! first record of that parent. Named lookups then scan the folder.
 
 use std::cmp::Ordering;
 use std::collections::HashMap;

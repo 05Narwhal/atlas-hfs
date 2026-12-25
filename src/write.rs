@@ -847,7 +847,7 @@ impl Volume {
         }
     }
 
-    /// The name as stored, after the format's rules (design §4.2).
+    /// The name as stored, after the format's rules.
     fn encode_name(&self, name: &str) -> Result<Vec<u8>> {
         if name.is_empty() {
             return Err(invalid_name("the name is empty"));
