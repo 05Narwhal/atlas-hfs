@@ -130,8 +130,8 @@ Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentatio
 | Remove | - | generated images (`release:HFS`) |
 | Overwrite | - | generated images (`release:HFS`) |
 | Check | - | generated images (`release:HFS`): fsck.hfs -fn on the harness images and on mkfs.hfs volumes the Linux driver filled, which that driver then reads identically and writes (tools/y5/hfs-native.sh) |
-| Crash safety | - | partial (`release:HFS`): 168 crash cuts: 153 repair with fsck.hfs -fy, 15 do not; Julian accepted it (e1214144610ea3) |
-| Verify after write | - | implemented (`test:a_copy_that_reads_back_wrong_stops_and_names_the_file`): every file copied in is read back after the commit and compared with the source (Y5 A2, in the app's writer); a difference stops the job and names the file; on by default except NTFS on Windows |
+| Crash safety | - | partial (`release:HFS`): 168 crash cuts: 153 repair with fsck.hfs -fy, 15 do not |
+| Verify after write | - | implemented (`test:a_copy_that_reads_back_wrong_stops_and_names_the_file`): every file copied in is read back after the commit and compared with the source (done by Disk Atlas, not by this crate); a difference stops the job and names the file; on by default except NTFS on Windows |
 | Repair inside a write | - | generated images (`test:lost_blocks_and_blocks_marked_free_are_put_right_by_the_first_write`): blocks nothing holds are freed, blocks of files marked free are marked used and the free count corrected, as fsck.hfs -fp does, with a repair journal that keeps the old bytes first; nothing is freed when anything else is wrong, and a volume whose used blocks are marked free and cannot be repaired is then refused; judged by fsck.hfs on a volume mkfs.hfs made and the Linux driver filled |
 
 Limits and unsupported features:
